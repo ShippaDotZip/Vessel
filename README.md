@@ -49,7 +49,17 @@ Firefox and WebKit (Chromium/Chrome CDP only), closed Shadow DOM piercing, autom
 
 ## Get started
 
-Build from source with [Blood](https://github.com/anomalyco/blood):
+### Quick install (Windows prebuilt binary)
+
+Download `vessel.exe` from [GitHub Releases (`v1.6.0`)](https://github.com/ShippaDotZip/Vessel/releases/latest):
+
+```powershell
+powershell -NoProfile -Command "New-Item -ItemType Directory -Force \"$HOME\.vessel\bin\" | Out-Null; $p = \"$HOME\.vessel\bin\vessel.exe\"; Invoke-WebRequest -UseBasicParsing 'https://github.com/ShippaDotZip/Vessel/releases/latest/download/vessel.exe' -OutFile $p; & $p version; Write-Output ('PATH=' + $p)"
+```
+
+### Build from source (Windows / macOS / Linux)
+
+Build with [Blood](https://github.com/anomalyco/blood):
 
 ```sh
 blood check
@@ -60,6 +70,10 @@ blood build -o vessel   # or: blood build -o vessel.exe on Windows
 # Live Chrome CDP E2E suite (13 checks, Python stdlib only)
 python tests/e2e_cdp_suite.py
 ```
+
+### Agent Skill (Pocket Agent & SKILL.md hosts)
+
+Import `skills/vessel/SKILL.md` directly from GitHub (`github:ShippaDotZip/Vessel/skills/vessel`, or `github:ShippaDotZip/Vessel` in hosts with skill auto-discovery). The skill includes binary download, MCP registration, and the browsing playbook.
 
 Common commands:
 
