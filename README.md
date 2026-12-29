@@ -53,8 +53,8 @@ Firefox and WebKit (Chromium/Chrome CDP only), closed Shadow DOM piercing, autom
 
 Download `vessel.exe` from [GitHub Releases (`v1.6.0`)](https://github.com/ShippaDotZip/Vessel/releases/latest):
 
-```powershell
-powershell -NoProfile -Command "New-Item -ItemType Directory -Force \"$HOME\.vessel\bin\" | Out-Null; $p = \"$HOME\.vessel\bin\vessel.exe\"; Invoke-WebRequest -UseBasicParsing 'https://github.com/ShippaDotZip/Vessel/releases/latest/download/vessel.exe' -OutFile $p; & $p version; Write-Output ('PATH=' + $p)"
+```cmd
+mkdir "%USERPROFILE%\.vessel\bin" 2>nul & curl.exe -fsSL -o "%USERPROFILE%\.vessel\bin\vessel.exe" https://github.com/ShippaDotZip/Vessel/releases/latest/download/vessel.exe && "%USERPROFILE%\.vessel\bin\vessel.exe" version && echo PATH=%USERPROFILE%\.vessel\bin\vessel.exe
 ```
 
 ### Build from source (Windows / macOS / Linux)
