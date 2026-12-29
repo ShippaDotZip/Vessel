@@ -1,0 +1,638 @@
+namespace vessel
+
+/// Pin high-signal lines (prices, servings, weather, scores, dates) to the top and cap to 5000 chars.
+pub fn mcp_shape_view(view: str) -> str {
+    let lines = view.lines()
+    let pin_words: Vec<str> = [
+        "serving", "yield", "tonight", "low", "audience",
+        "cheapest", "born", "price", "total", "$$", "us dollars",
+    ]
+    let pinned: Vec<str> = []
+    let is_pinned: Vec<bool> = Vec.filled(lines.len(), false)
+
+    for i in 0..lines.len() {
+        if pinned.len() >= 30 {
+            break
+        }
+        let lower = std.text.ascii_lower_str(lines[i])
+        let hit = for w in pin_words {
+            if lower.contains(w) {
+                break true
+            }
+        } else {
+            false
+        }
+        if hit {
+            pinned.push(lines[i].clone())
+            is_pinned[i] = true
+        }
+    }
+
+    let combined: Vec<str> = Vec.with_capacity(lines.len())
+    for p in pinned {
+        combined.push(p.clone())
+    }
+    for i in 0..lines.len() {
+        if !is_pinned[i] {
+            combined.push(lines[i].clone())
+        }
+    }
+    let joined = std.text.join(combined, "\n")
+    truncate_chars(joined, 5000)
+}
+
+/// Static JSON tool definitions for MCP `tools/list` (26 tools).
+pub fn mcp_tools_list_result() -> str {
+    """
+    {"tools":[{"name":"goto","description":"Navigate to a URL, return page snapshot","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"wait_text":{"type":"string"}},"required":["url"]}},{"name":"observe","description":"Snapshot current page (diff after first; includes page errors, JS dialogs, downloads, and new popup tabs)","inputSchema":{"type":"object","properties":{"full":{"type":"boolean"}}}},{"name":"find","description":"Search across ALL elements in the full AX tree (beyond render cap) by keywords and optional role","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"role":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}},{"name":"click","description":"Click element by ref from snapshot (also supports native <option> refs)","inputSchema":{"type":"object","properties":{"ref":{"type":"string"}},"required":["ref"]}},{"name":"click_selector","description":"CSS selector escape hatch: click an element by CSS selector piercing open Shadow DOM and OOPIFs","inputSchema":{"type":"object","properties":{"selector":{"type":"string"}},"required":["selector"]}},{"name":"click_xy","description":"Coordinate escape hatch: dispatch a trusted click at viewport (x, y) for <canvas>, maps, or unlabeled controls","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"]}},{"name":"hover","description":"Hover mouse over element by ref (opens hover menus and tooltips)","inputSchema":{"type":"object","properties":{"ref":{"type":"string"}},"required":["ref"]}},{"name":"fill","description":"Type text into an input or contenteditable editor by ref","inputSchema":{"type":"object","properties":{"ref":{"type":"string"},"text":{"type":"string"}},"required":["ref","text"]}},{"name":"drag","description":"Drag an element (from_ref) onto a target element (to_ref) via pointer events + HTML5 DragEvent fallback","inputSchema":{"type":"object","properties":{"from_ref":{"type":"string"},"to_ref":{"type":"string"}},"required":["from_ref","to_ref"]}},{"name":"upload_file","description":"Attach one or more local file paths to a file input by ref","inputSchema":{"type":"object","properties":{"ref":{"type":"string"},"files":{"type":"array","items":{"type":"string"}}},"required":["ref","files"]}},{"name":"press_key","description":"Press a keyboard key or modifier chord (Enter, Escape, Tab, Control+K, Ctrl+Shift+P, Shift+Tab, Alt+ArrowLeft, F5); routes to active OOPIF","inputSchema":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}},{"name":"scroll","description":"Scroll the page (down/up/top/bottom) or scroll a ref into view","inputSchema":{"type":"object","properties":{"direction":{"type":"string"},"amount":{"type":"integer"},"ref":{"type":"string"}}}},{"name":"select","description":"Select an option on a <select> dropdown (or direct <option> ref) by value or visible label","inputSchema":{"type":"object","properties":{"ref":{"type":"string"},"text":{"type":"string"}},"required":["ref","text"]}},{"name":"wait_for","description":"Wait until text appears in the AX tree or DOM (up to timeout_secs)","inputSchema":{"type":"object","properties":{"text":{"type":"string"},"timeout_secs":{"type":"integer"}},"required":["text"]}},{"name":"back","description":"Navigate back one page in history","inputSchema":{"type":"object","properties":{}}},{"name":"tabs","description":"Manage browser tabs (op: list, new, switch, close)","inputSchema":{"type":"object","properties":{"op":{"type":"string"},"url":{"type":"string"},"target_id":{"type":"string"}}}},{"name":"dialog","description":"Configure automatic JS dialog handling (policy: accept|dismiss, optional prompt_text for window.prompt)","inputSchema":{"type":"object","properties":{"policy":{"type":"string"},"prompt_text":{"type":"string"}},"required":["policy"]}},{"name":"downloads","description":"Manage browser downloads (op: list, wait, set_dir; optional dir, timeout_secs)","inputSchema":{"type":"object","properties":{"op":{"type":"string"},"dir":{"type":"string"},"timeout_secs":{"type":"integer"}}}},{"name":"network","description":"Control network blocking, headers, and scoped Fetch route mocking across main tab + OOPIFs (op: block_ads, block_urls, clear_blocks, set_headers, mock_route, clear_routes)","inputSchema":{"type":"object","properties":{"op":{"type":"string"},"urls":{"type":"array","items":{"type":"string"}},"headers":{"type":"object"},"url_contains":{"type":"string"},"status":{"type":"integer"},"content_type":{"type":"string"},"body":{"type":"string"}},"required":["op"]}},{"name":"viewport","description":"Set emulated viewport size (width, height, optional mobile boolean)","inputSchema":{"type":"object","properties":{"width":{"type":"integer"},"height":{"type":"integer"},"mobile":{"type":"boolean"}},"required":["width","height"]}},{"name":"cookies","description":"Export, import, or clear portable browser cookies (op: export, import, clear; optional path or cookies_json)","inputSchema":{"type":"object","properties":{"op":{"type":"string"},"path":{"type":"string"},"cookies_json":{"type":"string"}},"required":["op"]}},{"name":"storage_state","description":"Export, import, or clear Playwright-compatible storageState (cookies + origin localStorage; op: export, import, clear; optional path or state_json)","inputSchema":{"type":"object","properties":{"op":{"type":"string"},"path":{"type":"string"},"state_json":{"type":"string"}},"required":["op"]}},{"name":"extract","description":"Extract page text matching keywords (with Shadow DOM + iframe fallback)","inputSchema":{"type":"object","properties":{"keywords":{"type":"array","items":{"type":"string"}}},"required":["keywords"]}},{"name":"capture_ref","description":"Capture a clipped PNG screenshot of a single element ref (for canvas/charts)","inputSchema":{"type":"object","properties":{"ref":{"type":"string"}},"required":["ref"]}},{"name":"screenshot","description":"On-demand full-viewport PNG screenshot escape hatch for visual/canvas inspection","inputSchema":{"type":"object","properties":{}}},{"name":"handoff","description":"Bring browser window to front for human (captcha/login); set wait_secs > 0 to wait and resume","inputSchema":{"type":"object","properties":{"wait_secs":{"type":"integer"}}}}]}
+    """
+}
+
+/// Static JSON response for MCP `initialize`.
+pub fn mcp_initialize_result() -> str {
+    "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"vessel\",\"version\":\"1.6.0\"}}"
+}
+
+/// Build a JSON-RPC 2.0 response envelope line (with trailing newline).
+pub fn mcp_jsonrpc_response(id_json: str, result_json: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(id_json.len() + result_json.len() + 40)
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_str(id_json)
+    b.push_str(",\"result\":")
+    b.push_str(result_json)
+    b.push_str("}\n")
+    b.to_str() ?? "{}\n"
+}
+
+/// Build an MCP `tools/call` text result payload (truncating to 12000 chars).
+pub fn mcp_tool_text_result(text: str, is_error: bool) -> str {
+    let clipped = truncate_chars(text, 12000)
+    let b = std.bytes.Bytes.with_capacity(clipped.len() + 64)
+    b.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    json_push_quoted(mut b, clipped)
+    if is_error {
+        b.push_str("}],\"isError\":true}")
+    } else {
+        b.push_str("}]}")
+    }
+    b.to_str() ?? "{}"
+}
+
+/// Build an MCP `tools/call` image result payload (PNG base64 from `capture_ref`).
+pub fn mcp_tool_image_result(base64_png: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(base64_png.len() + 80)
+    b.push_str("{\"content\":[{\"type\":\"image\",\"data\":")
+    json_push_quoted(mut b, base64_png)
+    b.push_str(",\"mimeType\":\"image/png\"}]}")
+    b.to_str() ?? "{}"
+}
+
+priv fn mcp_call_tool(mut b: Browser, name: str, args: std.json.Value) -> (str, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { VesselError } {
+    if name == "goto" {
+        let url = if args.get_view("url") is .Some(v) { v.as_str() ?? "" } else { "" }
+        if url.is_empty() {
+            fail err("goto requires url")
+        }
+        let wait_text: Option<str> = if args.get_view("wait_text") is .Some(v) { v.as_str() } else { .None }
+        let _ = b.goto(url, wait_text, 10)?
+        let (_, view) = b.observe(true)?
+        return (mcp_shape_view(view), false)
+    }
+    if name == "observe" {
+        let full = if args.get_view("full") is .Some(v) { v.as_bool() ?? false } else { false }
+        let (_, view) = b.observe(full)?
+        return (mcp_shape_view(view), false)
+    }
+    if name == "find" {
+        let query = if args.get_view("query") is .Some(v) { v.as_str() ?? "" } else { "" }
+        if query.is_empty() {
+            fail err("find requires query")
+        }
+        let role_opt: Option<str> = if args.get_view("role") is .Some(v) { v.as_str() } else { .None }
+        let limit = if args.get_view("limit") is .Some(v) { v.as_u64() ?? 15 } else { 15 }
+        let res = b.find_in_page(query, role_opt, limit)?
+        return (res, false)
+    }
+    if name == "click" {
+        let ref_id = if args.get_view("ref") is .Some(v) { v.as_str() ?? "" } else { "" }
+        if ref_id.is_empty() {
+            fail err("click requires ref")
+        }
+        let href_opt = b.href(ref_id)?
+        let navigated = false
+        if href_opt is .Some(h) {
+            if h.starts_with("https://") {
+                let _ = b.goto(h, .None, 10)?
+                navigated = true
+            }
+        }
+        if !navigated {
+            b.click(ref_id)?
+        }
+        let (_, view) = b.observe(false)?
+        return (mcp_shape_view(view), false)
+    }
+    if name == "click_selector" {
+        let sel = if args.get_view("selector") is .Some(v) { v.as_str() ?? "" } else { "" }
+        if sel.is_empty() { fail err("click_selector requires selector") }
+        b.click_selector(sel)?
+        let (_, view) = b.observe(false)?
+        return (mcp_shape_view(view), false)
+    }
+    if name == "click_xy" {
+        let x = if args.get_view("x") is .Some(v) { v.as_f64() ?? -1.0 } else { -1.0 }
+        let y = if args.get_view("y") is .Some(v) { v.as_f64() ?? -1.0 } else { -1.0 }
+        if x < 0.0 || y < 0.0 { fail err("click_xy requires non-negative x and y") }
+        b.click_xy(x, y)?
+        let (_, view) = b.observe(false)?
+        return (mcp_shape_view(view), false)
+    }
+    if name == "hover" {
+        let ref_id = if args.get_view("ref") is .Some(v) { v.as_str() ?? "" } else { "" }
+        if ref_id.is_empty() {
+            fail err("hover requires ref")
+        }
+        b.hover(ref_id)?
+        let (_, view) = b.observe(false)?
+        return (mcp_shape_view(view), false)
+    }
+    if name == "fill" {
+        let ref_id = if args.get_view("ref") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let text_raw = if args.get_view("text") is .Some(v) { v.as_str() ?? "" } else { "" }
+        if ref_id.is_empty() {
+            fail err("fill requires ref")
+        }
+        b.fill(ref_id, truncate_chars(text_raw, 2000))?
+        let (_, view) = b.observe(false)?
+        return (mcp_shape_view(view), false)
+    }
+    if name == "drag" {
+        let from_ref = if args.get_view("from_ref") is .Some(v) { v.as_str() ?? "" } else if args.get_view("ref") is .Some(rv) { rv.as_str() ?? "" } else { "" }
+        let to_ref = if args.get_view("to_ref") is .Some(v) { v.as_str() ?? "" } else { "" }
+        if from_ref.is_empty() || to_ref.is_empty() {
+            fail err("drag requires from_ref and to_ref")
+        }
+        b.drag(from_ref, to_ref)?
+        let (_, view) = b.observe(false)?
+        return (mcp_shape_view(view), false)
+    }
+    if name == "upload_file" {
+        let ref_id = if args.get_view("ref") is .Some(v) { v.as_str() ?? "" } else { "" }
+        if ref_id.is_empty() {
+            fail err("upload_file requires ref")
+        }
+        let files: Vec<str> = []
+        if args.get_view("files") is .Some(fv) {
+            if fv.is_array() {
+                for i in 0..fv.len() {
+                    if fv.at_view(i) is .Some(item) {
+                        if item.as_str() is .Some(fs) {
+                            files.push(fs)
+                        }
+                    }
+                }
+            }
+        }
+        b.upload_file(ref_id, files)?
+        let (_, view) = b.observe(false)?
+        return ("Uploaded ${files.len()} file(s)\n${mcp_shape_view(view)}", false)
+    }
+    if name == "press_key" {
+        let key = if args.get_view("key") is .Some(v) { v.as_str() ?? "" } else { "" }
+        if key.is_empty() {
+            fail err("press_key requires key (e.g. Enter, Escape, Tab)")
+        }
+        b.press_key(key)?
+        let (_, view) = b.observe(false)?
+        return (mcp_shape_view(view), false)
+    }
+    if name == "scroll" {
+        let dir = if args.get_view("direction") is .Some(v) { v.as_str() ?? "down" } else { "down" }
+        let amt = if args.get_view("amount") is .Some(v) { v.as_i64() ?? 700 } else { 700 }
+        let ref_opt: Option<str> = if args.get_view("ref") is .Some(v) { v.as_str() } else { .None }
+        b.scroll(dir, amt, ref_opt)?
+        let (_, view) = b.observe(false)?
+        return (mcp_shape_view(view), false)
+    }
+    if name == "select" {
+        let ref_id = if args.get_view("ref") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let text_val = if args.get_view("text") is .Some(v) { v.as_str() ?? "" } else { "" }
+        if ref_id.is_empty() {
+            fail err("select requires ref")
+        }
+        let chosen = b.select_option(ref_id, text_val)?
+        let (_, view) = b.observe(false)?
+        return ("Selected: $chosen\n${mcp_shape_view(view)}", false)
+    }
+    if name == "wait_for" {
+        let text = if args.get_view("text") is .Some(v) { v.as_str() ?? "" } else { "" }
+        if text.is_empty() {
+            fail err("wait_for requires text")
+        }
+        let timeout_secs = if args.get_view("timeout_secs") is .Some(v) { v.as_u64() ?? 10 } else { 10 }
+        let (_, found) = b.wait_for_text(text, timeout_secs)
+        let (_, view) = b.observe(false)?
+        let prefix = if found { "Found \"$text\"" } else { "Timed out waiting for \"$text\"" }
+        return ("$prefix\n${mcp_shape_view(view)}", false)
+    }
+    if name == "back" {
+        b.back()?
+        let (_, view) = b.observe(true)?
+        return (mcp_shape_view(view), false)
+    }
+    if name == "tabs" {
+        let op = if args.get_view("op") is .Some(v) { v.as_str() ?? "list" } else { "list" }
+        if op == "new" {
+            let url = if args.get_view("url") is .Some(v) { v.as_str() ?? "about:blank" } else { "about:blank" }
+            let (tid, _) = b.new_tab(url, .None, 10)?
+            let (_, view) = b.observe(true)?
+            return ("Opened tab $tid\n${mcp_shape_view(view)}", false)
+        }
+        if op == "switch" {
+            let tid = if args.get_view("target_id") is .Some(v) { v.as_str() ?? "" } else { "" }
+            if tid.is_empty() { fail err("tabs switch requires target_id") }
+            let _ = b.switch_tab(tid)?
+            let (_, view) = b.observe(true)?
+            return (mcp_shape_view(view), false)
+        }
+        if op == "close" {
+            let tid_opt: Option<str> = if args.get_view("target_id") is .Some(v) { v.as_str() } else { .None }
+            let _ = b.close_tab(tid_opt)?
+            return ("Closed tab", false)
+        }
+        let tabs = b.list_tabs()?
+        let lines: Vec<str> = []
+        for t in tabs {
+            let mark = if t.current { "*" } else { " " }
+            lines.push("$mark [${t.target_id}] ${t.title} — ${t.url}")
+        }
+        return (std.text.join(lines, "\n"), false)
+    }
+    if name == "dialog" {
+        let policy = if args.get_view("policy") is .Some(v) { v.as_str() ?? "dismiss" } else { "dismiss" }
+        let prompt_text = if args.get_view("prompt_text") is .Some(v) { v.as_str() ?? "" } else { "" }
+        b.set_dialog_policy(policy, prompt_text)
+        return ("Dialog policy set to ${b.cdp.dialog_policy}", false)
+    }
+    if name == "downloads" {
+        let op = if args.get_view("op") is .Some(v) { v.as_str() ?? "list" } else { "list" }
+        if op == "set_dir" {
+            let dir = if args.get_view("dir") is .Some(v) { v.as_str() ?? "" } else { "" }
+            if dir.is_empty() { fail err("downloads set_dir requires dir") }
+            b.set_download_dir(dir)?
+            return ("Download directory set to ${b.download_dir}", false)
+        }
+        if op == "wait" {
+            let timeout_secs = if args.get_view("timeout_secs") is .Some(v) { v.as_u64() ?? 10 } else { 10 }
+            if b.wait_download(timeout_secs) is .Some((info, path)) {
+                return ("Downloaded ${info.filename} (${info.received} B) -> $path", false)
+            }
+            return ("Timed out waiting for download", false)
+        }
+        let dls = b.list_downloads()
+        if dls.is_empty() {
+            return ("No downloads yet (dir: ${b.download_dir})", false)
+        }
+        let lines: Vec<str> = []
+        for d in dls {
+            let path = std.path.join(b.download_dir, d.filename)
+            lines.push("[${d.state}] ${d.filename} (${d.received}/${d.total} B) -> $path")
+        }
+        return (std.text.join(lines, "\n"), false)
+    }
+    if name == "network" {
+        let op = if args.get_view("op") is .Some(v) { v.as_str() ?? "" } else { "" }
+        if op == "block_ads" {
+            b.block_ads()?
+            return ("Blocked ${default_ad_block_patterns().len()} common ad/tracker patterns", false)
+        }
+        if op == "block_urls" {
+            let urls: Vec<str> = []
+            if args.get_view("urls") is .Some(uv) {
+                if uv.is_array() {
+                    for i in 0..uv.len() {
+                        if uv.at_view(i) is .Some(item) {
+                            if item.as_str() is .Some(u) { urls.push(u) }
+                        }
+                    }
+                }
+            }
+            b.block_urls(urls)?
+            return ("Blocked ${urls.len()} URL pattern(s)", false)
+        }
+        if op == "clear_blocks" {
+            b.block_urls([])?
+            return ("Cleared URL blocks", false)
+        }
+        if op == "set_headers" {
+            let hdrs: Map<str, str> = Map.new()
+            if args.get_view("headers") is .Some(hv) {
+                match hv {
+                    .Object { keys, values } => {
+                        for i in 0..keys.len() {
+                            if i < values.len() {
+                                if values[i].as_str() is .Some(sv) {
+                                    hdrs.insert(keys[i].clone(), sv)
+                                }
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            let cnt = hdrs.len()
+            b.set_extra_headers(hdrs)?
+            return ("Set $cnt extra HTTP header(s)", false)
+        }
+        if op == "mock_route" {
+            let url_contains = if args.get_view("url_contains") is .Some(v) { v.as_str() ?? "" } else { "" }
+            if url_contains.is_empty() { fail err("network mock_route requires url_contains") }
+            let status = if args.get_view("status") is .Some(v) { v.as_u64() ?? 200 } else { 200 }
+            let ctype = if args.get_view("content_type") is .Some(v) { v.as_str() ?? "application/json" } else { "application/json" }
+            let body = if args.get_view("body") is .Some(v) { v.as_str() ?? "" } else { "" }
+            b.mock_route(url_contains, status, ctype, body)?
+            return ("Mocking requests containing \"$url_contains\" -> HTTP $status", false)
+        }
+        if op == "clear_routes" {
+            b.clear_routes()
+            return ("Cleared request mock routes", false)
+        }
+        fail err("unknown network op \"$op\"")
+    }
+    if name == "viewport" {
+        let w = if args.get_view("width") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+        let h = if args.get_view("height") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+        let mobile = if args.get_view("mobile") is .Some(v) { v.as_bool() ?? false } else { false }
+        if w < 100 || h < 100 { fail err("viewport requires width >= 100 and height >= 100") }
+        b.set_viewport(w, h, mobile)?
+        return ("Viewport set to ${w}x${h} (mobile=$mobile)", false)
+    }
+    if name == "cookies" {
+        let op = if args.get_view("op") is .Some(v) { v.as_str() ?? "export" } else { "export" }
+        if op == "clear" {
+            b.clear_cookies()?
+            return ("Cleared browser cookies", false)
+        }
+        if op == "import" {
+            let raw = if args.get_view("path") is .Some(pv) {
+                let p = pv.as_str() ?? ""
+                std.sys.Fs.read_text(p) catch {
+                    std.sys.IoError { .. } => fail err("failed to read cookies file $p")
+                    std.Malformed { .. } => fail err("cookies file $p is not valid UTF-8")
+                }
+            } else if args.get_view("cookies_json") is .Some(cv) {
+                cv.as_str() ?? ""
+            } else {
+                ""
+            }
+            if raw.is_empty() { fail err("cookies import requires path or cookies_json") }
+            let n = b.import_cookies(raw)?
+            return ("Imported $n cookie(s)", false)
+        }
+        let json = b.export_cookies()?
+        if args.get_view("path") is .Some(pv) {
+            if pv.as_str() is .Some(p) {
+                if !p.is_empty() {
+                    std.sys.write_text(p, json) catch {
+                        std.sys.IoError { .. } => fail err("failed to write cookies file $p")
+                    }
+                    return ("Exported cookies to $p (${json.len()} B)", false)
+                }
+            }
+        }
+        return (json, false)
+    }
+    if name == "storage_state" {
+        let op = if args.get_view("op") is .Some(v) { v.as_str() ?? "export" } else { "export" }
+        if op == "clear" {
+            b.clear_storage_state()?
+            return ("Cleared browser cookies and storage", false)
+        }
+        if op == "import" {
+            let raw = if args.get_view("path") is .Some(pv) {
+                let p = pv.as_str() ?? ""
+                std.sys.Fs.read_text(p) catch {
+                    std.sys.IoError { .. } => fail err("failed to read storageState file $p")
+                    std.Malformed { .. } => fail err("storageState file $p is not valid UTF-8")
+                }
+            } else if args.get_view("state_json") is .Some(sv) {
+                sv.as_str() ?? ""
+            } else {
+                ""
+            }
+            if raw.is_empty() { fail err("storage_state import requires path or state_json") }
+            let (cc, lc) = b.import_storage_state(raw)?
+            return ("Imported $cc cookie(s) and $lc localStorage item(s)", false)
+        }
+        let json = b.export_storage_state()?
+        if args.get_view("path") is .Some(pv) {
+            if pv.as_str() is .Some(p) {
+                if !p.is_empty() {
+                    std.sys.write_text(p, json) catch {
+                        std.sys.IoError { .. } => fail err("failed to write storageState file $p")
+                    }
+                    return ("Exported storageState to $p (${json.len()} B)", false)
+                }
+            }
+        }
+        return (json, false)
+    }
+    if name == "extract" {
+        let keywords: Vec<str> = []
+        if args.get_view("keywords") is .Some(kv) {
+            if kv.is_array() {
+                for i in 0..kv.len() {
+                    if kv.at_view(i) is .Some(item) {
+                        if item.as_str() is .Some(ks) {
+                            keywords.push(ks)
+                        }
+                    }
+                }
+            }
+        }
+        let (_, txt) = b.extract(keywords)?
+        return (txt, false)
+    }
+    if name == "capture_ref" {
+        let ref_id = if args.get_view("ref") is .Some(v) { v.as_str() ?? "" } else { "" }
+        if ref_id.is_empty() {
+            fail err("capture_ref requires ref")
+        }
+        let b64 = b.capture_ref(ref_id)?
+        return (b64, true)
+    }
+    if name == "screenshot" {
+        let b64 = b.screenshot()?
+        return (b64, true)
+    }
+    if name == "handoff" {
+        let wait_secs = if args.get_view("wait_secs") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+        if wait_secs > 0 {
+            let (u, recovered) = b.handoff_wait(wait_secs)?
+            if recovered {
+                let (_, view) = b.observe(true)?
+                return ("Human handoff resumed at $u\n${mcp_shape_view(view)}", false)
+            }
+            return ("Handoff wait timed out at $u", false)
+        }
+        let u = b.handoff()?
+        return ("Window to front: $u", false)
+    }
+    fail err("unknown tool $name")
+}
+
+/// Handle a non-browser MCP JSON-RPC method cleanly (returns `.Some(result_json)` if handled).
+pub fn mcp_dispatch_static(method: str) -> Option<str> {
+    if method == "initialize" {
+        return .Some(mcp_initialize_result())
+    }
+    if method == "tools/list" {
+        return .Some(mcp_tools_list_result().trim())
+    }
+    if method != "tools/call" {
+        return .Some("{}")
+    }
+    .None
+}
+
+priv fn read_stdin_line(mut buf: std.bytes.Bytes, mut pos: u64) -> Option<str> needs { std.sys.Stdio } {
+    loop () {
+        let view = buf.view_of()
+        for i in pos..view.len() {
+            if view[i] == '\n' {
+                let line = std.text.from_utf8_lossy(view[pos..i])
+                pos = i + 1
+                if pos >= buf.len() {
+                    buf.clear()
+                    pos = 0
+                } else if pos >= 65536 {
+                    let rem = buf.len() - pos
+                    let fresh = std.bytes.Bytes.with_capacity(rem)
+                    fresh.push_bytes(buf.view_of()[pos..])
+                    buf = move fresh
+                    pos = 0
+                }
+                return .Some(line)
+            }
+        }
+        let n = std.sys.Stdio.read_in(mut buf) catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0 {
+            if pos < buf.len() {
+                let line = std.text.from_utf8_lossy(buf.view_of()[pos..])
+                buf.clear()
+                pos = 0
+                return .Some(line)
+            }
+            return .None
+        }
+        continue()
+    }
+}
+
+/// Run the Vessel MCP stdio JSON-RPC server with lazy Chrome launch or warm attach.
+pub fn run_mcp_server(opts: BrowserOptions) needs { std.sys.Host } {
+    let browser_opt: Option<Browser> = .None
+    let in_buf = std.bytes.Bytes.new()
+    let in_pos: u64 = 0
+
+    while read_stdin_line(mut in_buf, mut in_pos) is .Some(raw_line) {
+        let line = raw_line.trim()
+        if line.is_empty() {
+            continue
+        }
+        let req_res = try std.json.Value.parse(line)
+        let .Ok(req) = req_res else {
+            continue
+        }
+        let method = if req.get_view("method") is .Some(mv) {
+            mv.as_str() ?? ""
+        } else {
+            ""
+        }
+        if method.starts_with("notifications/") {
+            continue
+        }
+        let id_opt: Option<str> = if req.get_view("id") is .Some(idv) {
+            if idv.is_null() { .None } else { .Some(idv.encode()) }
+        } else {
+            .None
+        }
+
+        let result_json = if mcp_dispatch_static(method) is .Some(static_res) {
+            static_res
+        } else {
+            let tool_name = if req.get_view("params") is .Some(p) {
+                if p.get_view("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+            } else {
+                ""
+            }
+            let tool_args = if req.get_view("params") is .Some(p) {
+                if p.get_view("arguments") is .Some(av) { av.to_owned() } else { std.json.Value.Null }
+            } else {
+                std.json.Value.Null
+            }
+
+            let ensured_res: Result<Browser, VesselError> = match move browser_opt {
+                .Some(existing) => .Ok(existing)
+                .None => try Browser.start_with(BrowserOptions {
+                    port: opts.port,
+                    attach_if_running: opts.attach_if_running,
+                    force_headed: opts.force_headed,
+                    profile_name: opts.profile_name.clone(),
+                    block_ads: opts.block_ads,
+                    download_dir: opts.download_dir.clone(),
+                    viewport: opts.viewport,
+                    ephemeral: opts.ephemeral,
+                })
+            }
+            match move ensured_res {
+                .Ok(b) => {
+                    let call_res = try mcp_call_tool(mut b, tool_name, tool_args)
+                    browser_opt = .Some(b)
+                    match call_res {
+                        .Ok((payload, is_img)) => if is_img {
+                            mcp_tool_image_result(payload)
+                        } else {
+                            mcp_tool_text_result(payload, false)
+                        }
+                        .Err(e) => mcp_tool_text_result("error: ${e.message}", true)
+                    }
+                }
+                .Err(e) => {
+                    browser_opt = .None
+                    mcp_tool_text_result("error: ${e.message}", true)
+                }
+            }
+        }
+
+        if id_opt is .Some(id_json) {
+            let out_line = mcp_jsonrpc_response(id_json, result_json)
+            write_stdout(out_line)
+        }
+    }
+
+    if move browser_opt is .Some(b) {
+        b.stop()
+    }
+}
+
+test "mcp_shape_view pins price and keyword lines first" {
+    let sample = "[e1] link \"Home\"\n[e2] link \"About\"\n[e3] text \"$$24.99\"\n[e4] heading \"Total servings: 8\""
+    let shaped = mcp_shape_view(sample)
+    let lines = shaped.lines()
+    assert lines.len() == 4
+    assert lines[0] == "[e3] text \"$$24.99\""
+    assert lines[1] == "[e4] heading \"Total servings: 8\""
+    assert lines[2] == "[e1] link \"Home\""
+}
+
+test "mcp_dispatch_static handles initialize and all 26 tools in tools/list" {
+    let init = mcp_dispatch_static("initialize")
+    assert init is .Some(s) && s.contains("\"vessel\"") && s.contains("1.6.0")
+    let list = mcp_dispatch_static("tools/list")
+    assert list is .Some(s) && s.contains("\"storage_state\"") && s.contains("\"click_selector\"") && s.contains("\"screenshot\"")
+    let parsed = std.json.Value.parse(list ?? "{}")?
+    assert parsed.get_view("tools") is .Some(t) && t.len() == 26
+}

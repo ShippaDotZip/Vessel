@@ -1,0 +1,174 @@
+namespace vessel
+
+/// A single reproducible benchmark task in the Vessel Gauntlet.
+pub struct GauntletTask {
+    pub name: str
+    pub task: str
+    pub url: str
+}
+
+/// The 8 public benchmark tasks (identical to Handrail's public Gauntlet).
+pub fn gauntlet_tasks() -> Vec<GauntletTask> {
+    [
+        GauntletTask {
+            name: "bestbuy-price",
+            task: "Find the price of the Insignia 4-Port USB 3.0 Powered Hub. Open its product page by clicking its ref, then answer with name and price.",
+            url: "https://www.bestbuy.com/site/searchpage.jsp?st=powered+usb+hub",
+        },
+        GauntletTask {
+            name: "wiki-fact",
+            task: "When was Marie Curie born? Answer with the date.",
+            url: "https://en.wikipedia.org/wiki/Marie_Curie",
+        },
+        GauntletTask {
+            name: "weather",
+            task: "What is tonight's forecast low temperature? Answer with the temperature.",
+            url: "https://forecast.weather.gov/MapClick.php?lat=28.151&lon=-82.461",
+        },
+        GauntletTask {
+            name: "recipe",
+            task: "How many servings does this pancake recipe yield? Answer with the number.",
+            url: "https://www.allrecipes.com/recipe/21014/good-old-fashioned-pancakes/",
+        },
+        GauntletTask {
+            name: "flights",
+            task: "What is the cheapest flight price shown from Tampa to Chicago? Answer with the price.",
+            url: "https://www.google.com/travel/flights?q=flights+from+Tampa+to+Chicago",
+        },
+        GauntletTask {
+            name: "zillow",
+            task: "What is the cheapest home price shown in Lutz? Answer with the price.",
+            url: "https://www.zillow.com/lutz-fl/",
+        },
+        GauntletTask {
+            name: "rotten-tomatoes",
+            task: "What is the Rotten Tomatoes audience score for Oppenheimer? Answer with the percent.",
+            url: "https://www.rottentomatoes.com/m/oppenheimer",
+        },
+        GauntletTask {
+            name: "walmart-hub",
+            task: "Find a powered USB hub and its price. Answer with name and price.",
+            url: "https://www.walmart.com/search?q=powered+usb+hub",
+        },
+    ]
+}
+
+/// Options for running the 8-task Gauntlet benchmark.
+pub struct GauntletOptions {
+    pub model: Option<str> = .None
+    pub port: u16 = 9333
+    pub attach: bool = false
+    pub profile_name: Option<str> = .None
+    pub show_stats: bool = false
+}
+
+/// Run all 8 Gauntlet benchmark tasks sequentially and print one summary line per task.
+pub fn run_gauntlet(opts: GauntletOptions) needs { std.sys.Host } {
+    let model = opts.model
+        ?? std.sys.Env.var_non_empty("GAUNTLET_MODEL")
+        ?? "hermes3:8b"
+    let tasks = gauntlet_tasks()
+    for i in 0..tasks.len() {
+        let t = tasks[i]
+        let t0 = std.sys.Clock.now()
+        let task_port = if opts.attach { opts.port } else { opts.port + i.to_u16() }
+        let res = try run_agent_task_with(t.task, t.url, AgentOptions {
+            model: model.clone(),
+            max_steps: 10,
+            port: task_port,
+            attach: opts.attach,
+            profile_name: opts.profile_name.clone(),
+            handoff_wait_secs: 0,
+            record_path: .None,
+            show_stats: opts.show_stats,
+        })
+        let secs = format_secs_1(std.sys.Clock.now() - t0)
+        match res {
+            .Ok(r) => {
+                let ans = r.answer ?? "None"
+                let rsn = r.reason ?? "None"
+                write_stdout("GAUNTLET ${t.name} ${r.status} ${secs}s answer=$ans reason=$rsn\n")
+            }
+            .Err(e) => {
+                write_stdout("GAUNTLET ${t.name} ERROR ${secs}s ${e.message}\n")
+            }
+        }
+        if !opts.attach {
+            std.time.sleep(std.time.millis(800))
+        }
+    }
+}
+
+/// Scripted multi-site compression and latency benchmark (`vessel bench`, no LLM required).
+pub fn run_bench(port: u16, attach: bool, profile_name: Option<str>) -> u8 needs { std.sys.Host } {
+    let urls: Vec<(str, str)> = [
+        ("wikipedia", "https://en.wikipedia.org/wiki/Marie_Curie"),
+        ("weather", "https://forecast.weather.gov/MapClick.php?lat=28.151&lon=-82.461"),
+        ("allrecipes", "https://www.allrecipes.com/recipe/21014/good-old-fashioned-pancakes/"),
+        ("example", "https://example.com/"),
+    ]
+    let t_total = std.sys.Clock.now()
+    let b_res = try Browser.start_with(BrowserOptions {
+        port,
+        attach_if_running: attach,
+        force_headed: false,
+        profile_name: profile_name.clone(),
+    })
+    let b = match move b_res {
+        .Ok(br) => br
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vessel bench start error: ${e.message}")
+            return 1
+        }
+    }
+
+    let sum_html: u64 = 0
+    let sum_snap: u64 = 0
+    let sum_diff: u64 = 0
+    write_stdout("SITE | ELAPSED_S | ELEMENTS | DOM_HTML_B | SNAP_B | EST_TOK | RATIO | NO_CHANGE_B\n")
+    for item in urls {
+        let name = item.0
+        let url = item.1
+        let t0 = std.sys.Clock.now()
+        let nav = try b.goto(url, .None, 12)
+        if nav is .Err(e) {
+            write_stdout("$name | ERROR | ${e.message}\n")
+            continue
+        }
+        let obs1 = try b.observe(true)
+        let .Ok((snap, full_txt)) = obs1 else {
+            write_stdout("$name | ERROR | observe failed\n")
+            continue
+        }
+        let obs2 = try b.observe(false)
+        let diff_bytes = match obs2 {
+            .Ok((_, dtxt)) => dtxt.len()
+            .Err(_) => 0u64
+        }
+        let html_b = (try b.dom_html_bytes()).ok() ?? 0u64
+        let elapsed = format_secs_2(std.sys.Clock.now() - t0)
+        let snap_b = full_txt.len()
+        let est_tok = (snap_b + 3) / 4
+        let ratio = if snap_b > 0 { html_b / snap_b } else { 0u64 }
+        sum_html += html_b
+        sum_snap += snap_b
+        sum_diff += diff_bytes
+        write_stdout("$name | ${elapsed}s | ${snap.elements.len()} | $html_b | $snap_b | ~$est_tok | ${ratio}x | ${diff_bytes}B\n")
+    }
+
+    let stats = b.get_stats()
+    let total_s = format_secs_2(std.sys.Clock.now() - t_total)
+    b.stop()
+
+    let overall_ratio = if sum_snap > 0 { sum_html / sum_snap } else { 0u64 }
+    let est_total_tok = (sum_snap + 3) / 4
+    write_stdout("---\nTOTAL elapsed=${total_s}s | DOM_HTML=${sum_html}B -> SNAP=${sum_snap}B (~${est_total_tok} tok, ${overall_ratio}x smaller) | no_change_sum=${sum_diff}B | cdp_calls=${stats.cdp_calls} | diff_hits=${stats.diff_hits}\n")
+    0
+}
+
+test "gauntlet_tasks contains all 8 benchmark tasks" {
+    let tasks = gauntlet_tasks()
+    assert tasks.len() == 8
+    assert tasks[0].name == "bestbuy-price"
+    assert tasks[7].name == "walmart-hub"
+}

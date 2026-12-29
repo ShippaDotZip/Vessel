@@ -1,0 +1,492 @@
+namespace vessel
+
+const VERSION: str = "1.6.0"
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let help = """
+        Vessel $VERSION — compact, verified, human-in-the-loop accessibility browser layer (written in Blood)
+
+        Usage:
+          vessel mcp [--port PORT] [--headed] [--attach] [--profile NAME] [--ephemeral] [--block-ads] [--viewport WxH] [--downloads DIR]
+                                                                            Run stdio JSON-RPC MCP server (26 tools)
+          vessel serve [--port PORT] [--headed] [--profile NAME]            Start persistent warm Chrome daemon
+          vessel agent <task> <url> [model] [flags]                         Run local-model agent loop (default: hermes3:8b)
+            flags: --attach | --profile NAME | --ephemeral | --record FILE | --handoff-wait SECS
+                   --block-ads | --viewport WxH | --downloads DIR | --allow-destructive | --stats
+          vessel gauntlet [model] [--attach] [--profile NAME] [--stats]     Run the 8-task public benchmark suite
+          vessel bench [--attach] [--profile NAME]                          Run scripted multi-site compression & speed benchmark
+          vessel probe <url> [keywords...] [--attach] [--profile NAME] [--ephemeral] [--block-ads] [--viewport WxH] [--stats]
+                                                                            Snapshot page (+ Shadow DOM fallback)
+          vessel replay <trace.jsonl>                                       Deterministically replay a trace offline (no Chrome)
+          vessel doctor [--port PORT] [--profile NAME]                      Verify Chrome, profile, CDP port, and Ollama health
+          vessel version                                                    Print version
+
+        Environment variables (VESSEL_* or legacy A11Y_*):
+          VESSEL_HEADED=1           Show visible Chrome window (recommended for agent / handoff)
+          VESSEL_ATTACH=1           Attach to an already-running warm Chrome daemon on VESSEL_PORT
+          VESSEL_EPHEMERAL=1        Use a fresh temporary clean-room Chrome profile (zero persisted cookies)
+          VESSEL_BLOCK_ADS=1        Block common ad & tracker URLs via CDP Network.setBlockedURLs
+          VESSEL_DISMISS_BANNERS=1  Auto-dismiss common cookie/GDPR consent banners on navigation
+          VESSEL_HANDOFF_WAIT=60    Wait up to N seconds for human captcha/login solve and auto-resume
+          VESSEL_RECORD=trace.jsonl Record agent steps to JSONL for offline deterministic replay
+          VESSEL_CHROME=PATH        Custom Chrome/Chromium executable path
+          VESSEL_PROFILE=DIR        Persistent Chrome profile (default: ~/.vessel/agent-profile)
+          VESSEL_DOWNLOADS=DIR      Download directory (default: ~/.vessel/downloads)
+          VESSEL_PORT=9333          Remote debugging port
+          GAUNTLET_MODEL=MODEL      Override default gauntlet Ollama model
+    """
+    write_stdout(help)
+}
+
+priv fn parse_port_env() -> u16 needs { std.sys.Env } {
+    if env_compat("VESSEL_PORT", "A11Y_PORT") is .Some(ps) {
+        if (try std.num.parse_u64(ps)).ok() is .Some(p) {
+            if p > 0 && p <= 65535 {
+                return p.to_u16()
+            }
+        }
+    }
+    9333u16
+}
+
+priv fn run_doctor(port: u16, profile_name: Option<str>) -> u8 needs { std.sys.Host } {
+    let ok_all = true
+    let chrome = find_chrome()
+    let chrome_exists = (try std.sys.Fs.exists(chrome)).ok() == .Some(true)
+    if chrome_exists {
+        write_stdout("[OK]   Chrome binary: $chrome\n")
+    } else {
+        write_stdout("[WARN] Chrome binary not found at path (will try PATH): $chrome\n")
+        ok_all = false
+    }
+
+    let profile_dir = resolve_profile_dir(profile_name)
+    let _ = (try std.sys.Fs.make_dir_all(profile_dir)).is_ok()
+    write_stdout("[OK]   Profile dir:   $profile_dir\n")
+
+    if probe_cdp_ws_url(port) is .Some(ws) {
+        write_stdout("[OK]   Warm Chrome CDP running on port $port ($ws)\n")
+    } else {
+        write_stdout("[INFO] No warm Chrome on port $port (run `vessel serve --headed` for sub-second attach)\n")
+    }
+
+    let ollama_host = std.sys.Env.var_non_empty("VESSEL_OLLAMA_HOST") ?? "127.0.0.1"
+    let ollama_port_str = std.sys.Env.var_non_empty("VESSEL_OLLAMA_PORT") ?? "11434"
+    let ollama_port = (std.num.parse_u64(ollama_port_str) ?? 11434u64).to_u16()
+    let ollama_res = try http_get(ollama_host, ollama_port, "/api/tags", 2)
+    match ollama_res {
+        .Ok(r) => {
+            if r.status == 200 {
+                let count: u64 = 0
+                if (try std.json.Value.parse(r.body)).ok() is .Some(jv) {
+                    if jv.get_view("models") is .Some(ms) {
+                        count = ms.len()
+                    }
+                }
+                write_stdout("[OK]   Ollama reachable at $ollama_host:$ollama_port ($count models available)\n")
+            } else {
+                write_stdout("[WARN] Ollama HTTP ${r.status} at $ollama_host:$ollama_port\n")
+            }
+        }
+        .Err(_) => {
+            write_stdout("[INFO] Ollama not reachable at $ollama_host:$ollama_port (optional: only needed for `vessel agent` / `gauntlet`)\n")
+        }
+    }
+
+    if ok_all { 0 } else { 1 }
+}
+
+priv fn run_probe(url: str, keywords: Vec<str>, opts: BrowserOptions, show_stats: bool) -> u8 needs { std.sys.Host } {
+    let t0 = std.sys.Clock.now()
+    let b_res = try Browser.start_with(opts)
+    let b = match move b_res {
+        .Ok(br) => br
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vessel probe start error: ${e.message}")
+            return 1
+        }
+    }
+    let t_browser = std.sys.Clock.now() - t0
+    let was_attached = b.attached
+    let nav_res = try b.goto(url, .None, 15)
+    if nav_res is .Err(e) {
+        std.sys.Stdio.eprintln("vessel probe goto error: ${e.message}")
+        b.stop()
+        return 1
+    }
+    let (snap, txt) = if keywords.is_empty() {
+        let obs_res = try b.observe(true)
+        match obs_res {
+            .Ok(pair) => pair
+            .Err(e) => {
+                std.sys.Stdio.eprintln("vessel probe observe error: ${e.message}")
+                b.stop()
+                return 1
+            }
+        }
+    } else {
+        let ext_res = try b.extract(keywords)
+        match ext_res {
+            .Ok(pair) => pair
+            .Err(e) => {
+                std.sys.Stdio.eprintln("vessel probe extract error: ${e.message}")
+                b.stop()
+                return 1
+            }
+        }
+    }
+    let final_url = (try b.url()).ok() ?? url.clone()
+    let html_bytes = (try b.dom_html_bytes()).ok() ?? 0u64
+    let stats = b.get_stats()
+    let elapsed = format_secs_2(std.sys.Clock.now() - t0)
+    let launch_s = format_secs_2(t_browser)
+    b.stop()
+
+    let mode = if was_attached { "ATTACHED" } else { "COLD" }
+    let est_tok = (txt.len() + 3) / 4
+    let ratio = if txt.len() > 0 { html_bytes / txt.len() } else { 0u64 }
+    write_stdout("URL: $final_url\n")
+    write_stdout("MODE: $mode | ELEMENTS: ${snap.elements.len()} | SNAPSHOT_BYTES: ${txt.len()} (~$est_tok tok) | DOM_HTML_BYTES: $html_bytes (${ratio}x smaller) | ELAPSED_S: $elapsed\n")
+    if show_stats {
+        write_stdout("STATS: browser_start_s=$launch_s | cdp_calls=${stats.cdp_calls} | snapshots=${stats.snapshots}\n")
+    }
+    write_stdout("---\n")
+    write_stdout(txt)
+    write_stdout("\n")
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.is_empty() {
+        print_usage()
+        return 0
+    }
+    let cmd = args[0]
+    let port = parse_port_env()
+    let env_attach = env_compat("VESSEL_ATTACH", "A11Y_ATTACH").is_some()
+
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        print_usage()
+        return 0
+    }
+    if cmd == "version" || cmd == "--version" {
+        write_stdout("vessel $VERSION\n")
+        return 0
+    }
+    if cmd == "doctor" {
+        let doc_port = port
+        let prof: Option<str> = .None
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--port" && i + 1 < args.len() {
+                if (try std.num.parse_u64(args[i + 1])).ok() is .Some(p) {
+                    if p > 0 && p <= 65535 { doc_port = p.to_u16() }
+                }
+                i += 2
+            } else if args[i] == "--profile" && i + 1 < args.len() {
+                prof = .Some(args[i + 1].clone())
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        return run_doctor(doc_port, prof)
+    }
+    if cmd == "serve" {
+        let srv_port = port
+        let headed = env_compat("VESSEL_HEADED", "A11Y_HEADED").is_some()
+        let prof: Option<str> = .None
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--headed" {
+                headed = true
+                i += 1
+            } else if args[i] == "--port" && i + 1 < args.len() {
+                if (try std.num.parse_u64(args[i + 1])).ok() is .Some(p) {
+                    if p > 0 && p <= 65535 { srv_port = p.to_u16() }
+                }
+                i += 2
+            } else if args[i] == "--profile" && i + 1 < args.len() {
+                prof = .Some(args[i + 1].clone())
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        let res = try launch_warm_chrome(srv_port, headed, prof)
+        match res {
+            .Ok((pid, ws_url)) => {
+                write_stdout("Warm Chrome daemon ready (pid=$pid port=$srv_port)\nCDP: $ws_url\nUse VESSEL_ATTACH=1 or --attach for sub-second commands.\n")
+                return 0
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("vessel serve error: ${e.message}")
+                return 1
+            }
+        }
+    }
+    if cmd == "mcp" {
+        let mcp_port = port
+        let headed = env_compat("VESSEL_HEADED", "A11Y_HEADED").is_some()
+        let attach = env_attach
+        let block_ads = env_compat("VESSEL_BLOCK_ADS", "A11Y_BLOCK_ADS").is_some()
+        let ephemeral = env_compat("VESSEL_EPHEMERAL", "A11Y_EPHEMERAL").is_some()
+        let prof: Option<str> = .None
+        let dl_dir: Option<str> = .None
+        let vp: Option<(u64, u64)> = .None
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--headed" {
+                headed = true
+                i += 1
+            } else if args[i] == "--attach" {
+                attach = true
+                i += 1
+            } else if args[i] == "--block-ads" {
+                block_ads = true
+                i += 1
+            } else if args[i] == "--ephemeral" {
+                ephemeral = true
+                i += 1
+            } else if args[i] == "--port" && i + 1 < args.len() {
+                if (try std.num.parse_u64(args[i + 1])).ok() is .Some(p) {
+                    if p > 0 && p <= 65535 { mcp_port = p.to_u16() }
+                }
+                i += 2
+            } else if args[i] == "--profile" && i + 1 < args.len() {
+                prof = .Some(args[i + 1].clone())
+                i += 2
+            } else if args[i] == "--downloads" && i + 1 < args.len() {
+                dl_dir = .Some(args[i + 1].clone())
+                i += 2
+            } else if args[i] == "--viewport" && i + 1 < args.len() {
+                vp = parse_viewport_spec(args[i + 1])
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        run_mcp_server(BrowserOptions {
+            port: mcp_port,
+            attach_if_running: attach,
+            force_headed: headed,
+            profile_name: prof,
+            block_ads,
+            download_dir: dl_dir,
+            viewport: vp,
+            ephemeral,
+        })
+        return 0
+    }
+    if cmd == "agent" {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("usage: vessel agent <task> <start_url> [model] [--attach] [--profile NAME] [--ephemeral] [--record FILE] [--handoff-wait SECS] [--block-ads] [--viewport WxH] [--downloads DIR] [--allow-destructive] [--stats]")
+            return 2
+        }
+        let task = args[1]
+        let start_url = args[2]
+        let model = "hermes3:8b"
+        let attach = env_attach
+        let block_ads = env_compat("VESSEL_BLOCK_ADS", "A11Y_BLOCK_ADS").is_some()
+        let ephemeral = env_compat("VESSEL_EPHEMERAL", "A11Y_EPHEMERAL").is_some()
+        let safe_mode = true
+        let prof: Option<str> = .None
+        let dl_dir: Option<str> = .None
+        let vp: Option<(u64, u64)> = .None
+        let show_stats = false
+        let record_path: Option<str> = std.sys.Env.var_non_empty("VESSEL_RECORD")
+        let handoff_wait: u64 = if std.sys.Env.var_non_empty("VESSEL_HANDOFF_WAIT") is .Some(ws) {
+            std.num.parse_u64(ws) ?? 0u64
+        } else {
+            0u64
+        }
+        let i: u64 = 3
+        while i < args.len() {
+            if args[i] == "--attach" {
+                attach = true
+                i += 1
+            } else if args[i] == "--block-ads" {
+                block_ads = true
+                i += 1
+            } else if args[i] == "--ephemeral" {
+                ephemeral = true
+                i += 1
+            } else if args[i] == "--allow-destructive" {
+                safe_mode = false
+                i += 1
+            } else if args[i] == "--stats" {
+                show_stats = true
+                i += 1
+            } else if args[i] == "--profile" && i + 1 < args.len() {
+                prof = .Some(args[i + 1].clone())
+                i += 2
+            } else if args[i] == "--downloads" && i + 1 < args.len() {
+                dl_dir = .Some(args[i + 1].clone())
+                i += 2
+            } else if args[i] == "--viewport" && i + 1 < args.len() {
+                vp = parse_viewport_spec(args[i + 1])
+                i += 2
+            } else if args[i] == "--record" && i + 1 < args.len() {
+                record_path = .Some(args[i + 1].clone())
+                i += 2
+            } else if args[i] == "--handoff-wait" && i + 1 < args.len() {
+                handoff_wait = std.num.parse_u64(args[i + 1]) ?? 60u64
+                i += 2
+            } else if !args[i].starts_with("--") {
+                model = args[i].clone()
+                i += 1
+            } else {
+                i += 1
+            }
+        }
+        let t0 = std.sys.Clock.now()
+        let res = try run_agent_task_with(task, start_url, AgentOptions {
+            model,
+            max_steps: 8,
+            port,
+            attach,
+            profile_name: prof,
+            handoff_wait_secs: handoff_wait,
+            record_path,
+            show_stats,
+            block_ads,
+            download_dir: dl_dir,
+            viewport: vp,
+            ephemeral,
+            safe_mode,
+        })
+        let elapsed = format_secs_2(std.sys.Clock.now() - t0)
+        match res {
+            .Ok(r) => {
+                let json = encode_agent_result_json(r)
+                write_stdout("RESULT $json\n")
+                write_stdout("total_s $elapsed\n")
+                return 0
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("vessel agent error: ${e.message}")
+                return 1
+            }
+        }
+    }
+    if cmd == "gauntlet" {
+        let model_opt: Option<str> = .None
+        let attach = env_attach
+        let prof: Option<str> = .None
+        let show_stats = false
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--attach" {
+                attach = true
+                i += 1
+            } else if args[i] == "--stats" {
+                show_stats = true
+                i += 1
+            } else if args[i] == "--profile" && i + 1 < args.len() {
+                prof = .Some(args[i + 1].clone())
+                i += 2
+            } else if !args[i].starts_with("--") {
+                model_opt = .Some(args[i].clone())
+                i += 1
+            } else {
+                i += 1
+            }
+        }
+        run_gauntlet(GauntletOptions {
+            model: model_opt,
+            port,
+            attach,
+            profile_name: prof,
+            show_stats,
+        })
+        return 0
+    }
+    if cmd == "bench" {
+        let attach = env_attach
+        let prof: Option<str> = .None
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--attach" {
+                attach = true
+                i += 1
+            } else if args[i] == "--profile" && i + 1 < args.len() {
+                prof = .Some(args[i + 1].clone())
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        return run_bench(port, attach, prof)
+    }
+    if cmd == "probe" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("usage: vessel probe <url> [keywords...] [--attach] [--profile NAME] [--stats]")
+            return 2
+        }
+        let url = args[1]
+        let attach = env_attach
+        let block_ads = env_compat("VESSEL_BLOCK_ADS", "A11Y_BLOCK_ADS").is_some()
+        let ephemeral = env_compat("VESSEL_EPHEMERAL", "A11Y_EPHEMERAL").is_some()
+        let prof: Option<str> = .None
+        let vp: Option<(u64, u64)> = .None
+        let show_stats = false
+        let kws: Vec<str> = []
+        let i: u64 = 2
+        while i < args.len() {
+            if args[i] == "--attach" {
+                attach = true
+                i += 1
+            } else if args[i] == "--block-ads" {
+                block_ads = true
+                i += 1
+            } else if args[i] == "--ephemeral" {
+                ephemeral = true
+                i += 1
+            } else if args[i] == "--stats" {
+                show_stats = true
+                i += 1
+            } else if args[i] == "--profile" && i + 1 < args.len() {
+                prof = .Some(args[i + 1].clone())
+                i += 2
+            } else if args[i] == "--viewport" && i + 1 < args.len() {
+                vp = parse_viewport_spec(args[i + 1])
+                i += 2
+            } else {
+                kws.push(args[i].clone())
+                i += 1
+            }
+        }
+        return run_probe(url, kws, BrowserOptions {
+            port,
+            attach_if_running: attach,
+            force_headed: false,
+            profile_name: prof,
+            block_ads,
+            download_dir: .None,
+            viewport: vp,
+            ephemeral,
+        }, show_stats)
+    }
+    if cmd == "replay" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("usage: vessel replay <trace.jsonl>")
+            return 2
+        }
+        let rep_res = try replay_trace_file(args[1])
+        match rep_res {
+            .Ok(rep) => {
+                write_stdout("REPLAY steps=${rep.total_steps} parsed=${rep.parsed_actions} verified=${rep.verified_answers} blocked_answers=${rep.blocked_answers} blocked_gotos=${rep.blocked_gotos} mismatches=${rep.mismatches}\n")
+                return if rep.mismatches == 0 { 0 } else { 1 }
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("vessel replay error: ${e.message}")
+                return 1
+            }
+        }
+    }
+
+    std.sys.Stdio.eprintln("unknown command: $cmd")
+    print_usage()
+    2
+}

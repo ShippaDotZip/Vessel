@@ -1,0 +1,709 @@
+namespace vessel
+
+/// Recorded JavaScript dialog event from Chrome.
+@derive(std.Eq, std.Show)
+pub struct DialogInfo {
+    pub dtype: str
+    pub message: str
+    pub session: Option<str>
+}
+
+/// Tracked browser download state.
+@derive(std.Eq, std.Show)
+pub struct DownloadInfo {
+    pub guid: str
+    pub url: str
+    pub filename: str
+    pub state: str
+    pub received: u64
+    pub total: u64
+}
+
+/// Network request interception rule matched on URL substring for CDP `Fetch.requestPaused`.
+@derive(std.Eq, std.Show)
+pub struct RouteRule {
+    pub url_contains: str
+    pub status: u64
+    pub content_type: str
+    pub body: str
+}
+
+/// Chrome DevTools Protocol client over a raw RFC 6455 WebSocket.
+/// Tracks JS dialogs, downloads, DOM readiness, inflight network requests,
+/// out-of-process cross-origin iframes (OOPIFs), request mocks, and console/HTTP error events.
+pub struct CdpClient {
+    priv ws: WsClient
+    priv next_id: u64
+    pub call_count: u64
+    pub dom_ready: bool
+    pub load_fired: bool
+    pub dialog_policy: str
+    pub dialog_prompt_text: str
+    pub last_dialog: Option<DialogInfo>
+    pub downloads: Vec<DownloadInfo>
+    pub route_rules: Vec<RouteRule>
+    pub blocked_urls: Vec<str>
+    priv inflight: Map<str, u64>
+    priv oopif_sessions: Map<str, str>
+    priv recent_errors: Vec<str>
+    priv recent_dialogs: Vec<str>
+    priv recent_downloads: Vec<str>
+    priv recent_new_tabs: Vec<str>
+}
+
+pub fn CdpClient.connect(ws_url: str) -> CdpClient needs { std.sys.Net, std.sys.Dns, std.sys.Random } fails { VesselError } {
+    let ws = WsClient.connect(ws_url)?
+    CdpClient {
+        ws,
+        next_id: 0,
+        call_count: 0,
+        dom_ready: false,
+        load_fired: false,
+        dialog_policy: "dismiss",
+        dialog_prompt_text: "",
+        last_dialog: .None,
+        downloads: [],
+        route_rules: [],
+        blocked_urls: [],
+        inflight: Map.new(),
+        oopif_sessions: Map.new(),
+        recent_errors: [],
+        recent_dialogs: [],
+        recent_downloads: [],
+        recent_new_tabs: [],
+    }
+}
+
+/// Count inflight requests younger than `max_age_ns` (ignores long-lived SSE/long-poll streams).
+pub fn count_active_inflight(inflight: Map<str, u64>, now_ns: u64, max_age_ns: u64) -> u64 {
+    let cnt: u64 = 0
+    let keys = inflight.keys_view()
+    for k in keys {
+        if inflight.get_view(k) is .Some(ts) {
+            if now_ns >= ts && (now_ns - ts) <= max_age_ns {
+                cnt += 1
+            }
+        }
+    }
+    cnt
+}
+
+/// Number of currently active (non-stale, < 4s old) inflight network requests observed via CDP Network events.
+/// Long-lived SSE / streaming fetch connections automatically age out so `settle` and `wait_for` never stall.
+pub fn CdpClient.inflight_count(mut cdp: CdpClient) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let max_age: u64 = 4_000_000_000
+    let stale: Vec<str> = []
+    let keys = cdp.inflight.keys_view()
+    for k in keys {
+        if cdp.inflight.get_view(k) is .Some(ts) {
+            if now > ts && (now - ts) > max_age {
+                stale.push(k.clone())
+            }
+        }
+    }
+    for s in stale {
+        let _ = cdp.inflight.remove(s)
+    }
+    count_active_inflight(cdp.inflight, now, max_age)
+}
+
+/// Return currently attached out-of-process cross-origin iframe session IDs.
+pub fn CdpClient.oopif_session_ids(cdp: CdpClient) -> Vec<str> {
+    let keys = cdp.oopif_sessions.keys_view()
+    let out: Vec<str> = Vec.with_capacity(keys.len())
+    for k in keys {
+        out.push(k.clone())
+    }
+    out
+}
+
+/// Drain and return accumulated console/JS/HTTP error notes since the last observe.
+pub fn CdpClient.take_recent_errors(mut cdp: CdpClient) -> Vec<str> {
+    let out = std.mem.replace(mut cdp.recent_errors, [])
+    out
+}
+
+/// Drain and return accumulated JS dialog notes (`alert`/`confirm`/`prompt`/`beforeunload`) since the last observe.
+pub fn CdpClient.take_recent_dialogs(mut cdp: CdpClient) -> Vec<str> {
+    let out = std.mem.replace(mut cdp.recent_dialogs, [])
+    out
+}
+
+/// Drain and return newly completed/canceled download notes since the last observe.
+pub fn CdpClient.take_recent_downloads(mut cdp: CdpClient) -> Vec<str> {
+    let out = std.mem.replace(mut cdp.recent_downloads, [])
+    out
+}
+
+/// Drain and return popup / `target="_blank"` tab creation notes since the last observe.
+pub fn CdpClient.take_recent_new_tabs(mut cdp: CdpClient) -> Vec<str> {
+    let out = std.mem.replace(mut cdp.recent_new_tabs, [])
+    out
+}
+
+/// Build scoped `Fetch.enable` params so Chrome ONLY pauses URLs matching active mock rules (zero idle stalls).
+pub fn build_fetch_enable_params(rules: Vec<RouteRule>) -> str {
+    let p = std.bytes.Bytes.new()
+    p.push_str("{\"patterns\":[")
+    for i in 0..rules.len() {
+        if i > 0 { p.push_byte(',') }
+        let pat = if rules[i].url_contains == "*" { "*" } else { "*${rules[i].url_contains}*" }
+        p.push_str("{\"urlPattern\":")
+        json_push_quoted(mut p, pat)
+        p.push_byte('}')
+    }
+    p.push_str("]}")
+    p.to_str() ?? "{\"patterns\":[]}"
+}
+
+/// Reset navigation readiness, inflight requests, OOPIFs, and stale errors before navigating.
+pub fn CdpClient.reset_navigation_state(mut cdp: CdpClient) {
+    cdp.dom_ready = false
+    cdp.load_fired = false
+    cdp.inflight = Map.new()
+    cdp.oopif_sessions = Map.new()
+    cdp.recent_errors = []
+    cdp.recent_dialogs = []
+}
+
+/// Format a handled JS dialog into a concise note for `observe`.
+pub fn format_dialog_note(dtype: str, message: str, accepted: bool, prompt_text: str) -> str {
+    let action = if accepted {
+        if dtype == "prompt" && !prompt_text.is_empty() {
+            "accepted: \"${truncate_chars(prompt_text, 60)}\""
+        } else {
+            "accepted"
+        }
+    } else {
+        "dismissed"
+    }
+    "[dialog.$dtype] \"${truncate_chars(message, 120)}\" ($action)"
+}
+
+/// Build CDP `Fetch.fulfillRequest` params JSON with base64-encoded body and Content-Type header.
+pub fn build_fetch_fulfill_params(request_id: str, rule: RouteRule) -> str {
+    let b64 = std.enc.base64_str(std.bytes.of_str(rule.body), .Standard)
+    let p = std.bytes.Bytes.with_capacity(b64.len() + 192)
+    p.push_str("{\"requestId\":")
+    json_push_quoted(mut p, request_id)
+    p.push_str(",\"responseCode\":")
+    p.push_u64(rule.status)
+    p.push_str(",\"responseHeaders\":[{\"name\":\"Content-Type\",\"value\":")
+    json_push_quoted(mut p, rule.content_type)
+    p.push_str("},{\"name\":\"Access-Control-Allow-Origin\",\"value\":\"*\"}],\"body\":")
+    json_push_quoted(mut p, b64)
+    p.push_byte('}')
+    p.to_str() ?? "{}"
+}
+
+/// Find the first matching RouteRule for a paused request URL.
+pub fn find_matching_route(rules: Vec<RouteRule>, url: str) -> Option<RouteRule> {
+    for r in rules {
+        if r.url_contains == "*" || url.contains(r.url_contains) {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+priv fn CdpClient.push_error_note(mut cdp: CdpClient, note: str) {
+    let trimmed = truncate_chars(note.trim(), 180)
+    if trimmed.is_empty() {
+        return
+    }
+    // Deduplicate and cap at 8 notes per observe window
+    for existing in cdp.recent_errors {
+        if existing == trimmed {
+            return
+        }
+    }
+    if cdp.recent_errors.len() >= 8 {
+        return
+    }
+    cdp.recent_errors.push(trimmed)
+}
+
+/// Format a CDP `Runtime.consoleAPICalled` event (error level only) into a concise note.
+pub fn format_console_error_event(params: std.json.Value) -> Option<str> {
+    let ctype = if params.get_view("type") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+    if ctype != "error" {
+        return .None
+    }
+    let parts: Vec<str> = []
+    if params.get_view("args") is .Some(args) {
+        if args.is_array() {
+            for i in 0..args.len() {
+                if args.at_view(i) is .Some(arg) {
+                    if arg.get_view("value") is .Some(vv) {
+                        if vv.as_str() is .Some(s) {
+                            parts.push(s)
+                        } else if !vv.is_null() {
+                            parts.push(vv.encode())
+                        }
+                    } else if arg.get_view("description") is .Some(dv) {
+                        if dv.as_str() is .Some(d) {
+                            parts.push(d)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        return .None
+    }
+    .Some("[console.error] ${std.text.join(parts, " ")}")
+}
+
+/// Format a CDP `Runtime.exceptionThrown` event into a concise note.
+pub fn format_exception_event(params: std.json.Value) -> Option<str> {
+    let .Some(details) = params.get_view("exceptionDetails") else { return .None }
+    if details.get_view("exception") is .Some(exc) {
+        if exc.get_view("description") is .Some(dv) {
+            if dv.as_str() is .Some(desc) {
+                let first_line = desc.lines().get_cloned(0) ?? desc
+                return .Some("[js.exception] $first_line")
+            }
+        }
+    }
+    if details.get_view("text") is .Some(tv) {
+        if tv.as_str() is .Some(t) {
+            if !t.is_empty() {
+                return .Some("[js.exception] $t")
+            }
+        }
+    }
+    .None
+}
+
+/// Format a CDP `Network.responseReceived` event with HTTP status >= 400 (ignoring favicon noise).
+pub fn format_http_error_event(params: std.json.Value) -> Option<str> {
+    let .Some(resp) = params.get_view("response") else { return .None }
+    let status = if resp.get_view("status") is .Some(sv) { sv.as_u64() ?? 0 } else { 0 }
+    if status < 400 {
+        return .None
+    }
+    let url = if resp.get_view("url") is .Some(uv) { uv.as_str() ?? "" } else { "" }
+    if url.contains("favicon.ico") {
+        return .None
+    }
+    .Some("[HTTP $status] ${truncate_chars(url, 120)}")
+}
+
+priv fn CdpClient.handle_event(mut cdp: CdpClient, msg: std.json.Value) needs { std.sys.Net, std.sys.Clock } {
+    let method = if msg.get_view("method") is .Some(mv) {
+        mv.as_str() ?? ""
+    } else {
+        ""
+    }
+    if method.is_empty() {
+        return
+    }
+    let session_opt: Option<str> = if msg.get_view("sessionId") is .Some(sv) {
+        sv.as_str()
+    } else {
+        .None
+    }
+
+    // Track Out-of-Process Cross-Origin Iframes (OOPIFs) automatically attached via Target.setAutoAttach
+    if method == "Target.attachedToTarget" {
+        if msg.get_view("params") is .Some(p) {
+            let child_sid = if p.get_view("sessionId") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let ttype = if p.get_view("targetInfo") is .Some(ti) {
+                if ti.get_view("type") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+            } else {
+                ""
+            }
+            let turl = if p.get_view("targetInfo") is .Some(ti) {
+                if ti.get_view("url") is .Some(uv) { uv.as_str() ?? "" } else { "" }
+            } else {
+                ""
+            }
+            if !child_sid.is_empty() && ttype == "iframe" {
+                cdp.oopif_sessions.insert(child_sid.clone(), turl)
+                let _ = (try cdp.send_fire_and_forget("Accessibility.enable", "{}", .Some(child_sid.clone()))).is_ok()
+                let _ = (try cdp.send_fire_and_forget("DOM.enable", "{}", .Some(child_sid.clone()))).is_ok()
+                let _ = (try cdp.send_fire_and_forget("Runtime.enable", "{}", .Some(child_sid.clone()))).is_ok()
+                // Propagate active URL blocks and Fetch route mocks into cross-origin OOPIFs
+                if !cdp.blocked_urls.is_empty() {
+                    let _ = (try cdp.send_fire_and_forget("Network.enable", "{}", .Some(child_sid.clone()))).is_ok()
+                    let bp = std.bytes.Bytes.new()
+                    bp.push_str("{\"urls\":[")
+                    for bi in 0..cdp.blocked_urls.len() {
+                        if bi > 0 { bp.push_byte(',') }
+                        json_push_quoted(mut bp, cdp.blocked_urls[bi])
+                    }
+                    bp.push_str("]}")
+                    let _ = (try cdp.send_fire_and_forget("Network.setBlockedURLs", bp.to_str() ?? "{\"urls\":[]}", .Some(child_sid.clone()))).is_ok()
+                }
+                if !cdp.route_rules.is_empty() {
+                    let fe = build_fetch_enable_params(cdp.route_rules)
+                    let _ = (try cdp.send_fire_and_forget("Fetch.enable", fe, .Some(child_sid.clone()))).is_ok()
+                }
+                // Also auto-attach nested cross-origin iframes inside this OOPIF
+                let _ = (try cdp.send_fire_and_forget("Target.setAutoAttach", "{\"autoAttach\":true,\"waitForDebuggerOnStart\":false,\"flatten\":true}", .Some(child_sid))).is_ok()
+            }
+        }
+        return
+    }
+
+    if method == "Target.detachedFromTarget" {
+        if msg.get_view("params") is .Some(p) {
+            if p.get_view("sessionId") is .Some(v) {
+                if v.as_str() is .Some(child_sid) {
+                    let _ = cdp.oopif_sessions.remove(child_sid)
+                }
+            }
+        }
+        return
+    }
+
+    // Track popup / `target="_blank"` pages opened from an existing page
+    if method == "Target.targetCreated" {
+        if msg.get_view("params") is .Some(p) {
+            if p.get_view("targetInfo") is .Some(ti) {
+                let ttype = if ti.get_view("type") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+                let opener = if ti.get_view("openerId") is .Some(ov) { ov.as_str() ?? "" } else { "" }
+                let tid = if ti.get_view("targetId") is .Some(idv) { idv.as_str() ?? "" } else { "" }
+                let turl = if ti.get_view("url") is .Some(uv) { uv.as_str() ?? "" } else { "" }
+                if ttype == "page" && !opener.is_empty() && !tid.is_empty() {
+                    let note = "[new_tab] target_id=$tid url=${truncate_chars(turl, 100)}"
+                    if cdp.recent_new_tabs.len() < 8 {
+                        cdp.recent_new_tabs.push(note)
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    if method == "Page.domContentEventFired" {
+        cdp.dom_ready = true
+        return
+    }
+    if method == "Page.loadEventFired" {
+        cdp.dom_ready = true
+        cdp.load_fired = true
+        return
+    }
+
+    if method == "Runtime.consoleAPICalled" {
+        if msg.get_view("params") is .Some(p) {
+            if format_console_error_event(p) is .Some(note) {
+                cdp.push_error_note(note)
+            }
+        }
+        return
+    }
+
+    if method == "Runtime.exceptionThrown" {
+        if msg.get_view("params") is .Some(p) {
+            if format_exception_event(p) is .Some(note) {
+                cdp.push_error_note(note)
+            }
+        }
+        return
+    }
+
+    if method == "Network.responseReceived" {
+        if msg.get_view("params") is .Some(p) {
+            if format_http_error_event(p) is .Some(note) {
+                cdp.push_error_note(note)
+            }
+        }
+        return
+    }
+
+    if method == "Network.requestWillBeSent" {
+        if msg.get_view("params") is .Some(p) {
+            if p.get_view("requestId") is .Some(rv) {
+                if rv.as_str() is .Some(rid) {
+                    let rtype = if p.get_view("type") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+                    if rtype == "" || rtype == "Document" || rtype == "XHR" || rtype == "Fetch" || rtype == "Script" {
+                        // Exclude SSE / EventSource / streaming endpoints from blocking settle
+                        let is_stream = if p.get_view("request") is .Some(rq) {
+                            if rq.get_view("headers") is .Some(hdrs) {
+                                let acc = if hdrs.get_view("Accept") is .Some(av) { av.as_str() ?? "" } else if hdrs.get_view("accept") is .Some(av2) { av2.as_str() ?? "" } else { "" }
+                                std.text.ascii_lower_str(acc).contains("text/event-stream")
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                        if !is_stream {
+                            cdp.inflight.insert(move rid, std.sys.Clock.now())
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    if method == "Network.loadingFinished" || method == "Network.loadingFailed" {
+        if msg.get_view("params") is .Some(p) {
+            if p.get_view("requestId") is .Some(rv) {
+                if rv.as_str() is .Some(rid) {
+                    let _ = cdp.inflight.remove(rid)
+                }
+            }
+            if method == "Network.loadingFailed" {
+                let canceled = if p.get_view("canceled") is .Some(cv) { cv.as_bool() ?? false } else { false }
+                let rtype = if p.get_view("type") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+                if !canceled && (rtype == "XHR" || rtype == "Fetch") {
+                    let et = if p.get_view("errorText") is .Some(ev) { ev.as_str() ?? "network error" } else { "network error" }
+                    cdp.push_error_note("[net.fail] $rtype: $et")
+                }
+            }
+        }
+        return
+    }
+
+    if method == "Page.javascriptDialogOpening" {
+        let dtype = if msg.get_view("params") is .Some(p) {
+            if p.get_view("type") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+        } else {
+            ""
+        }
+        let message = if msg.get_view("params") is .Some(p) {
+            if p.get_view("message") is .Some(mv) { mv.as_str() ?? "" } else { "" }
+        } else {
+            ""
+        }
+        cdp.last_dialog = .Some(DialogInfo {
+            dtype: dtype.clone(),
+            message: message.clone(),
+            session: session_opt.clone(),
+        })
+        let accept = dtype == "alert" || dtype == "beforeunload" || cdp.dialog_policy == "accept"
+        let p = std.bytes.Bytes.new()
+        p.push_str("{\"accept\":")
+        if accept { p.push_str("true") } else { p.push_str("false") }
+        if accept && dtype == "prompt" && !cdp.dialog_prompt_text.is_empty() {
+            p.push_str(",\"promptText\":")
+            json_push_quoted(mut p, cdp.dialog_prompt_text)
+        }
+        p.push_byte('}')
+        let note = format_dialog_note(dtype, message, accept, cdp.dialog_prompt_text)
+        if cdp.recent_dialogs.len() < 8 {
+            cdp.recent_dialogs.push(note)
+        }
+        let _ = (try cdp.send_fire_and_forget("Page.handleJavaScriptDialog", p.to_str() ?? "{\"accept\":true}", session_opt)).is_ok()
+        return
+    }
+
+    if method == "Fetch.requestPaused" {
+        if msg.get_view("params") is .Some(p) {
+            let rid = if p.get_view("requestId") is .Some(rv) { rv.as_str() ?? "" } else { "" }
+            let req_url = if p.get_view("request") is .Some(rq) {
+                if rq.get_view("url") is .Some(uv) { uv.as_str() ?? "" } else { "" }
+            } else {
+                ""
+            }
+            if !rid.is_empty() {
+                if find_matching_route(cdp.route_rules, req_url) is .Some(rule) {
+                    let fp = build_fetch_fulfill_params(rid, rule)
+                    let _ = (try cdp.send_fire_and_forget("Fetch.fulfillRequest", fp, session_opt)).is_ok()
+                } else {
+                    let cp = std.bytes.Bytes.new()
+                    cp.push_str("{\"requestId\":")
+                    json_push_quoted(mut cp, rid)
+                    cp.push_byte('}')
+                    let _ = (try cdp.send_fire_and_forget("Fetch.continueRequest", cp.to_str() ?? "{}", session_opt)).is_ok()
+                }
+            }
+        }
+        return
+    }
+
+    if method == "Browser.downloadWillBegin" || method == "Page.downloadWillBegin" {
+        if msg.get_view("params") is .Some(p) {
+            let guid = if p.get_view("guid") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let url = if p.get_view("url") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let filename = if p.get_view("suggestedFilename") is .Some(v) { v.as_str() ?? "" } else { "" }
+            cdp.downloads.push(DownloadInfo {
+                guid,
+                url,
+                filename,
+                state: "inProgress",
+                received: 0,
+                total: 0,
+            })
+        }
+        return
+    }
+
+    if method == "Browser.downloadProgress" || method == "Page.downloadProgress" {
+        if msg.get_view("params") is .Some(p) {
+            let guid = if p.get_view("guid") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let state = if p.get_view("state") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let received = if p.get_view("receivedBytes") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+            let total = if p.get_view("totalBytes") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+            for i in 0..cdp.downloads.len() {
+                if cdp.downloads[i].guid == guid {
+                    let prev_state = cdp.downloads[i].state.clone()
+                    cdp.downloads[i].state = state.clone()
+                    cdp.downloads[i].received = received
+                    cdp.downloads[i].total = total
+                    if state != prev_state && (state == "completed" || state == "canceled") {
+                        let fname = cdp.downloads[i].filename.clone()
+                        if cdp.recent_downloads.len() < 8 {
+                            cdp.recent_downloads.push("[download.$state] $fname ($received B)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Drain any already-buffered or readable CDP event frames without blocking.
+pub fn CdpClient.drain_events(mut cdp: CdpClient, max_frames: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for _ in 0..max_frames {
+        if !cdp.ws.has_pending_data() {
+            break
+        }
+        let raw_res = try cdp.ws.recv_text_timeout(200)
+        let .Ok(raw) = raw_res else { break }
+        if (try std.json.Value.parse(raw)).ok() is .Some(msg) {
+            if msg.get_view("id").is_none() {
+                cdp.handle_event(msg)
+            }
+        }
+    }
+}
+
+priv fn build_cdp_request(mid: u64, method: str, params_json: str, session: Option<str>) -> str {
+    let b = std.bytes.Bytes.with_capacity(method.len() + params_json.len() + 64)
+    b.push_str("{\"id\":")
+    b.push_u64(mid)
+    b.push_str(",\"method\":")
+    json_push_quoted(mut b, method)
+    b.push_str(",\"params\":")
+    if params_json.is_empty() {
+        b.push_str("{}")
+    } else {
+        b.push_str(params_json)
+    }
+    if session is .Some(sid) {
+        if !sid.is_empty() {
+            b.push_str(",\"sessionId\":")
+            json_push_quoted(mut b, sid)
+        }
+    }
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+priv fn CdpClient.send_fire_and_forget(mut cdp: CdpClient, method: str, params_json: str, session: Option<str>) needs { std.sys.Net } fails { VesselError } {
+    cdp.next_id += 1
+    cdp.call_count += 1
+    let payload = build_cdp_request(cdp.next_id, method, params_json, session)
+    cdp.ws.send_text(payload)?
+}
+
+/// Send a CDP command and wait up to `timeout_ms` for its matching response while dispatching events.
+pub fn CdpClient.call_timeout(mut cdp: CdpClient, method: str, params_json: str, session: Option<str>, timeout_ms: u64) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { VesselError } {
+    cdp.next_id += 1
+    cdp.call_count += 1
+    let mid = cdp.next_id
+    let payload = build_cdp_request(mid, method, params_json, session)
+    cdp.ws.send_text(payload)?
+
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    loop () {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            fail err("CDP $method timed out after ${timeout_ms}ms")
+        }
+        let rem_ms = ((deadline - now) / 1_000_000) + 1
+        let raw = cdp.ws.recv_text_timeout(rem_ms)?
+        let msg_res = try std.json.Value.parse(raw)
+        let .Ok(msg) = msg_res else {
+            continue()
+        }
+        if msg.get_view("id") is .Some(idv) {
+            if idv.as_u64() is .Some(resp_id) {
+                if resp_id == mid {
+                    if msg.get_view("error") is .Some(ev) {
+                        fail err("$method: ${ev.encode()}")
+                    }
+                    if msg.get_view("result") is .Some(rv) {
+                        return rv.to_owned()
+                    }
+                    return std.json.Value.Null
+                }
+            }
+            continue()
+        }
+        cdp.handle_event(msg)
+        continue()
+    }
+}
+
+/// Send a CDP command with the default 30-second timeout.
+pub fn CdpClient.call(mut cdp: CdpClient, method: str, params_json: str, session: Option<str>) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { VesselError } {
+    cdp.call_timeout(method, params_json, session, 30_000)?
+}
+
+pub fn CdpClient.close(move cdp: CdpClient) needs { std.sys.Net } {
+    cdp.ws.close()
+}
+
+test "build_cdp_request encodes valid JSON with and without sessionId" {
+    let r1 = build_cdp_request(1, "Target.getTargets", "{}", .None)
+    let v1 = std.json.Value.parse(r1)?
+    assert v1.get_view("id") is .Some(idv) && idv.as_u64() == .Some(1)
+    assert v1.get_view("method") is .Some(mv) && mv.as_str() == .Some("Target.getTargets")
+
+    let r2 = build_cdp_request(7, "Page.navigate", "{\"url\":\"https://example.com\"}", .Some("S-42"))
+    let v2 = std.json.Value.parse(r2)?
+    assert v2.get_view("sessionId") is .Some(sv) && sv.as_str() == .Some("S-42")
+}
+
+test "error event formatters capture console.error, exceptions, and HTTP 4xx/5xx" {
+    let ce = std.json.Value.parse("{\"type\":\"error\",\"args\":[{\"value\":\"Payment declined\"}]}")?
+    assert format_console_error_event(ce) == .Some("[console.error] Payment declined")
+
+    let log_info = std.json.Value.parse("{\"type\":\"log\",\"args\":[{\"value\":\"just info\"}]}")?
+    assert format_console_error_event(log_info).is_none()
+
+    let ex = std.json.Value.parse("{\"exceptionDetails\":{\"text\":\"Uncaught\",\"exception\":{\"description\":\"TypeError: x is null\\n  at app.js:12\"}}}")?
+    assert format_exception_event(ex) == .Some("[js.exception] TypeError: x is null")
+
+    let h403 = std.json.Value.parse("{\"response\":{\"status\":403,\"url\":\"https://api.example.com/checkout\"}}")?
+    assert format_http_error_event(h403) == .Some("[HTTP 403] https://api.example.com/checkout")
+
+    let fav = std.json.Value.parse("{\"response\":{\"status\":404,\"url\":\"https://example.com/favicon.ico\"}}")?
+    assert format_http_error_event(fav).is_none()
+}
+
+test "dialog notes and Fetch.fulfillRequest route mocking encode cleanly" {
+    assert format_dialog_note("alert", "Saved!", true, "") == "[dialog.alert] \"Saved!\" (accepted)"
+    assert format_dialog_note("confirm", "Delete?", false, "") == "[dialog.confirm] \"Delete?\" (dismissed)"
+    assert format_dialog_note("prompt", "PIN?", true, "4242") == "[dialog.prompt] \"PIN?\" (accepted: \"4242\")"
+
+    let rules: Vec<RouteRule> = [
+        RouteRule { url_contains: "/api/price", status: 200, content_type: "application/json", body: "{\"price\":42}" },
+    ]
+    assert find_matching_route(rules, "http://127.0.0.1/api/price?id=1") is .Some(r) && r.status == 200
+    assert find_matching_route(rules, "http://127.0.0.1/other").is_none()
+
+    let fp = build_fetch_fulfill_params("req-1", RouteRule { url_contains: "/api", status: 200, content_type: "application/json", body: "ok" })
+    let v = std.json.Value.parse(fp)?
+    assert v.get_view("requestId") is .Some(rv) && rv.as_str() == .Some("req-1")
+    assert v.get_view("responseCode") is .Some(cv) && cv.as_u64() == .Some(200)
+    assert v.get_view("body") is .Some(bv) && bv.as_str() == .Some("b2s=")
+
+    let fe = build_fetch_enable_params(rules)
+    let fv = std.json.Value.parse(fe)?
+    assert fv.get_view("patterns") is .Some(ps) && ps.len() == 1
+    assert fe.contains("*/api/price*")
+
+    let infl: Map<str, u64> = Map.new()
+    infl.insert("fresh", 9_000_000_000u64)
+    infl.insert("stale-sse", 1_000_000_000u64)
+    assert count_active_inflight(infl, 10_000_000_000u64, 4_000_000_000u64) == 1
+}

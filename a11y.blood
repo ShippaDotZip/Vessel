@@ -1,0 +1,742 @@
+namespace vessel
+
+/// A single filtered, normalized accessibility element from the browser AX tree.
+@derive(std.Eq, std.Show)
+pub struct A11yElement {
+    pub ref_id: str
+    pub role: str
+    pub name: str
+    pub states: Vec<(str, str)>
+    pub value: Option<str>
+    pub backend_id: Option<i64>
+    pub landmark: str = ""
+    pub session_id: str = ""
+}
+
+/// Snapshot of a page's accessibility tree.
+pub struct Snapshot {
+    pub elements: Vec<A11yElement>
+    pub taken_at_ns: u64
+}
+
+/// Diff between two snapshots keyed by stable `ref_id`.
+pub struct SnapshotDiff {
+    pub added: Vec<A11yElement>
+    pub removed: Vec<A11yElement>
+    pub changed: Vec<A11yElement>
+}
+
+/// Roles an agent usually cares about (matching Handrail's INTERESTING set plus complementary).
+pub fn is_interesting_role(role: str) -> bool {
+    role == "link" || role == "button" || role == "textbox" || role == "searchbox"
+        || role == "combobox" || role == "checkbox" || role == "radio"
+        || role == "switch" || role == "slider" || role == "spinbutton"
+        || role == "menuitem" || role == "menuitemcheckbox" || role == "menuitemradio"
+        || role == "tab" || role == "option" || role == "heading" || role == "img" || role == "image"
+        || role == "listitem" || role == "navigation" || role == "main"
+        || role == "banner" || role == "contentinfo" || role == "form"
+        || role == "dialog" || role == "alert" || role == "status"
+        || role == "progressbar" || role == "table" || role == "row"
+        || role == "cell" || role == "columnheader" || role == "treeitem"
+        || role == "article" || role == "region" || role == "complementary"
+}
+
+/// Actionable interactive roles (kept even when name is empty).
+pub fn is_actionable_role(role: str) -> bool {
+    role == "link" || role == "button" || role == "textbox" || role == "searchbox"
+        || role == "combobox" || role == "checkbox" || role == "radio"
+        || role == "switch" || role == "slider" || role == "spinbutton"
+        || role == "menuitem" || role == "tab" || role == "option"
+}
+
+/// Accessibility state properties preserved on elements.
+pub fn is_state_prop(name: str) -> bool {
+    name == "checked" || name == "selected" || name == "expanded"
+        || name == "disabled" || name == "required" || name == "readonly"
+        || name == "pressed" || name == "focused" || name == "invalid"
+}
+
+/// Classify ARIA landmark roles for scoping primary content vs sidebars/footers.
+pub fn landmark_class(role: str) -> str {
+    if role == "main" || role == "article" || role == "dialog" {
+        return "main"
+    }
+    if role == "complementary" || role == "navigation" || role == "contentinfo" || role == "banner" {
+        return "chrome"
+    }
+    ""
+}
+
+/// Base role priority (lower = rendered earlier).
+pub fn role_priority(role: str) -> u64 {
+    if role == "heading" { return 0 }
+    if role == "text" { return 1 }
+    if role == "button" || role == "textbox" || role == "searchbox"
+        || role == "combobox" || role == "checkbox" || role == "radio" {
+        return 2
+    }
+    if role == "listitem" || role == "cell" { return 3 }
+    if role == "link" { return 5 }
+    4
+}
+
+/// Combined landmark + role priority so main/article/dialog content ranks ahead of sidebars/footers.
+pub fn element_priority(e: A11yElement) -> u64 {
+    let base = role_priority(e.role)
+    if e.landmark == "main" {
+        return base
+    }
+    if e.landmark == "chrome" {
+        return base + 20
+    }
+    base + 10
+}
+
+/// Compute a stable ref ID identical to Handrail: `e<sha1(role\0name)[:6]>` (with `-N` on duplicate N>=2).
+pub fn make_stable_ref(role: str, name: str, occurrence: u64) -> str {
+    let key = std.bytes.Bytes.with_capacity(role.len() + 1 + name.len())
+    key.push_str(role)
+    key.push_byte(0u8)
+    key.push_str(name)
+    let kv = key.view_of()
+    let digest = if kv.len() < (1u64 << 61) {
+        std.crypto.sha1(kv)
+    } else {
+        [0u8; 20]
+    }
+    let hex_full = std.enc.hex_str_in(digest, .Lower)
+    let short_v: view str = hex_full[0..6]
+    let out = std.bytes.Bytes.new()
+    out.push_byte('e')
+    out.push_str(short_v.to_owned())
+    if occurrence > 1 {
+        out.push_byte('-')
+        out.push_u64(occurrence)
+    }
+    out.to_str() ?? "e000000"
+}
+
+/// Check if a string contains at least one ASCII digit.
+pub fn has_digit(s: str) -> bool {
+    for i in 0..s.len() {
+        if is_ascii_digit(s.byte(i)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Extract the string representation of a CDP AXValue (`{ "type": ..., "value": ... }`) or plain JSON scalar.
+pub fn ax_value_str(v: std.json.Value) -> Option<str> {
+    if v.is_object() {
+        if v.get_view("value") is .Some(inner) {
+            return json_scalar_to_str(inner)
+        }
+        return .None
+    }
+    json_scalar_to_str(v)
+}
+
+priv fn json_scalar_to_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Null => .None
+        .Str { value } => .Some(value.clone())
+        .Bool { value } => .Some(if value { "true" } else { "false" })
+        .Number { .. } => .Some(v.encode())
+        _ => .None
+    }
+}
+
+priv fn ax_prop_truthy_str(v: std.json.Value) -> Option<str> {
+    if v.is_object() {
+        if v.get_view("value") is .Some(inner) {
+            return json_truthy_str(inner)
+        }
+        return .None
+    }
+    json_truthy_str(v)
+}
+
+priv fn json_truthy_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Null => .None
+        .Bool { value } => if value { .Some("True") } else { .None }
+        .Str { value } => if value == "false" { .None } else { .Some(value.clone()) }
+        .Number { .. } => .Some(v.encode())
+        _ => .None
+    }
+}
+
+/// Intermediate raw AX node flattened from one or more frame trees.
+pub struct RawAxNode {
+    pub id: str
+    pub role: str
+    pub name: str
+    pub ignored: bool
+    pub child_ids: Vec<str>
+    pub states: Vec<(str, str)>
+    pub value: Option<str>
+    pub backend_id: Option<i64>
+    pub session_id: str = ""
+}
+
+/// Parse CDP `Accessibility.getFullAXTree` result JSON into prefixed `RawAxNode`s tagged with `session_id`.
+pub fn parse_ax_tree_nodes_for_session(frame_index: u64, session_id: str, tree_result: std.json.Value, mut out: Vec<RawAxNode>) {
+    let .Some(nodes_val) = tree_result.get_view("nodes") else {
+        return
+    }
+    if !nodes_val.is_array() {
+        return
+    }
+    let count = nodes_val.len()
+    for i in 0..count {
+        let .Some(node) = nodes_val.at_view(i) else {
+            continue
+        }
+        let raw_id = if node.get_view("nodeId") is .Some(nv) {
+            json_scalar_to_str(nv) ?? ""
+        } else {
+            ""
+        }
+        let id = "${frame_index}:${raw_id}"
+        let role = if node.get_view("role") is .Some(rv) {
+            ax_value_str(rv) ?? ""
+        } else {
+            ""
+        }
+        let name = if node.get_view("name") is .Some(nv) {
+            (ax_value_str(nv) ?? "").trim()
+        } else {
+            ""
+        }
+        let ignored = if node.get_view("ignored") is .Some(iv) {
+            iv.as_bool() ?? false
+        } else {
+            false
+        }
+
+        let child_ids: Vec<str> = []
+        if node.get_view("childIds") is .Some(cids) {
+            if cids.is_array() {
+                for j in 0..cids.len() {
+                    if cids.at_view(j) is .Some(cv) {
+                        if json_scalar_to_str(cv) is .Some(cs) {
+                            child_ids.push("${frame_index}:${cs}")
+                        }
+                    }
+                }
+            }
+        }
+
+        let states: Vec<(str, str)> = []
+        if node.get_view("properties") is .Some(props) {
+            if props.is_array() {
+                for j in 0..props.len() {
+                    if props.at_view(j) is .Some(p) {
+                        let pname = if p.get_view("name") is .Some(pnv) {
+                            pnv.as_str() ?? ""
+                        } else {
+                            ""
+                        }
+                        if is_state_prop(pname) {
+                            if p.get_view("value") is .Some(pv) {
+                                if ax_prop_truthy_str(pv) is .Some(sv) {
+                                    states.push((pname, sv))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let value: Option<str> = if node.get_view("value") is .Some(vv) {
+            ax_value_str(vv)
+        } else {
+            .None
+        }
+
+        let backend_id: Option<i64> = if node.get_view("backendDOMNodeId") is .Some(bv) {
+            bv.as_i64()
+        } else {
+            .None
+        }
+
+        out.push(RawAxNode {
+            id,
+            role,
+            name,
+            ignored,
+            child_ids,
+            states,
+            value,
+            backend_id,
+            session_id: session_id.clone(),
+        })
+    }
+}
+
+/// Parse CDP `Accessibility.getFullAXTree` result JSON into prefixed `RawAxNode`s (default main session).
+priv fn parse_ax_tree_nodes(frame_index: u64, tree_result: std.json.Value, mut out: Vec<RawAxNode>) {
+    parse_ax_tree_nodes_for_session(frame_index, "", tree_result, mut out)
+}
+
+priv fn collect_descendant_text(nodes: Vec<RawAxNode>, by_id: Map<str, u64>, node_idx: u64, depth: u64, mut parts: Vec<str>) {
+    let cids = nodes[node_idx].child_ids.len()
+    for i in 0..cids {
+        let cid = nodes[node_idx].child_ids[i].clone()
+        if by_id.get_view(cid) is .Some(cidx) {
+            let child_i = cidx
+            if nodes[child_i].role == "StaticText" {
+                let t = nodes[child_i].name.trim()
+                if !t.is_empty() {
+                    parts.push(t)
+                }
+            } else if depth < 3 {
+                collect_descendant_text(nodes, by_id, child_i, depth + 1, mut parts)
+            }
+        }
+    }
+}
+
+/// Propagate ARIA landmark class (`"main"`, `"chrome"`, `""`) top-down from parent nodes to descendants.
+priv fn propagate_landmarks(nodes: Vec<RawAxNode>, by_id: Map<str, u64>) -> Vec<str> {
+    let n = nodes.len()
+    let landmarks: Vec<str> = Vec.filled(n, "")
+    let parent_of: Vec<i64> = Vec.filled(n, -1i64)
+    for i in 0..n {
+        for j in 0..nodes[i].child_ids.len() {
+            let cid = nodes[i].child_ids[j].clone()
+            if by_id.get_view(cid) is .Some(cidx) {
+                if cidx < n && parent_of[cidx] < 0 {
+                    parent_of[cidx] = i.to_i64()
+                }
+            }
+        }
+    }
+    // Iterative ancestor walk (bounded depth 32 so cycles are impossible)
+    for i in 0..n {
+        let cur: i64 = i.to_i64()
+        let steps: u64 = 0
+        let found = ""
+        while cur >= 0 && steps < 32 {
+            let idx = cur.to_u64()
+            let lc = landmark_class(nodes[idx].role)
+            if !lc.is_empty() {
+                found = lc
+                break
+            }
+            cur = parent_of[idx]
+            steps += 1
+        }
+        landmarks[i] = found
+    }
+    landmarks
+}
+
+/// Filter, enrich, assign landmarks and stable refs to raw AX nodes to produce a Snapshot.
+pub fn build_snapshot(nodes: Vec<RawAxNode>, taken_at_ns: u64) -> Snapshot {
+    let by_id: Map<str, u64> = Map.new()
+    for i in 0..nodes.len() {
+        by_id.insert(nodes[i].id.clone(), i)
+    }
+    let landmarks = propagate_landmarks(nodes, by_id)
+
+    let elements: Vec<A11yElement> = []
+    let seen: Map<str, u64> = Map.new()
+
+    for i in 0..nodes.len() {
+        let role = nodes[i].role.clone()
+        let name = nodes[i].name.clone()
+
+        if role == "StaticText" && has_digit(name) {
+            role = "text"
+        }
+        if !is_interesting_role(role) && role != "text" {
+            continue
+        }
+        if nodes[i].ignored {
+            continue
+        }
+        if role == "status" || role == "alert" || role == "listitem" || role == "cell" || role == "row" {
+            let parts: Vec<str> = []
+            collect_descendant_text(nodes, by_id, i, 0, mut parts)
+            if !parts.is_empty() {
+                name = std.text.join(parts, " ")
+            }
+        }
+        if name.is_empty() && !is_actionable_role(role) {
+            continue
+        }
+
+        let key_buf = std.bytes.Bytes.with_capacity(role.len() + 1 + name.len())
+        key_buf.push_str(role)
+        key_buf.push_byte(0u8)
+        key_buf.push_str(name)
+        let key = key_buf.to_str() ?? ""
+
+        let count = if seen.get_view(key) is .Some(c) { c + 1 } else { 1u64 }
+        seen.insert(move key, count)
+
+        let ref_id = make_stable_ref(role, name, count)
+        let short_name = truncate_chars(name, 120)
+
+        elements.push(A11yElement {
+            ref_id,
+            role,
+            name: short_name,
+            states: nodes[i].states.clone(),
+            value: nodes[i].value.clone(),
+            backend_id: nodes[i].backend_id,
+            landmark: landmarks[i].clone(),
+            session_id: nodes[i].session_id.clone(),
+        })
+    }
+
+    Snapshot { elements, taken_at_ns }
+}
+
+/// Detect a common cookie/GDPR consent dismiss button ref on the page (for optional auto-dismiss).
+pub fn find_consent_dismiss_ref(snap: Snapshot) -> Option<str> {
+    let has_cookie_context = for e in snap.elements {
+        let low = std.text.ascii_lower_str(e.name)
+        if low.contains("cookie") || low.contains("privacy") || low.contains("consent") || low.contains("gdpr") {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_cookie_context {
+        return .None
+    }
+    let targets: Vec<str> = [
+        "accept all cookies", "accept all", "accept cookies", "i accept",
+        "reject all", "decline all", "agree & continue", "i agree", "got it",
+    ]
+    for e in snap.elements {
+        if e.role != "button" && e.role != "link" {
+            continue
+        }
+        let low = std.text.ascii_lower_str(e.name).trim()
+        for t in targets {
+            if low == t || low.starts_with(t) {
+                return .Some(e.ref_id.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Format a single element line: `[e123abc] role "name" (k=v) value="..."`.
+pub fn format_element_line(e: A11yElement) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    b.push_str(e.ref_id)
+    b.push_str("] ")
+    b.push_str(e.role)
+    b.push_str(" \"")
+    b.push_str(e.name)
+    b.push_byte('"')
+    if !e.states.is_empty() {
+        b.push_str(" (")
+        for i in 0..e.states.len() {
+            if i > 0 {
+                b.push_byte(' ')
+            }
+            b.push_str(e.states[i].0)
+            b.push_byte('=')
+            b.push_str(e.states[i].1)
+        }
+        b.push_byte(')')
+    }
+    if e.value is .Some(v) {
+        if !v.is_empty() {
+            b.push_str(" value=\"")
+            b.push_str(v)
+            b.push_byte('"')
+        }
+    }
+    b.to_str() ?? ""
+}
+
+/// Priority-capped rendering of a snapshot (main/article landmarks first, headings/text/controls before links/sidebars).
+pub fn render_snapshot(snap: Snapshot, limit: u64) -> str {
+    let indices: Vec<(u64, u64)> = Vec.with_capacity(snap.elements.len())
+    for i in 0..snap.elements.len() {
+        indices.push((element_priority(snap.elements[i]), i))
+    }
+    indices.sort_by { a, b =>
+        let p = a.0.cmp(b.0)
+        if p == .Equal { a.1.cmp(b.1) } else { p }
+    }
+    let cap = if indices.len() < limit { indices.len() } else { limit }
+    let lines: Vec<str> = Vec.with_capacity(cap)
+    for i in 0..cap {
+        let idx = indices[i].1
+        lines.push(format_element_line(snap.elements[idx]))
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Compute added, removed, and changed elements between two snapshots by stable `ref_id`.
+pub fn diff_snapshots(old_snap: Snapshot, new_snap: Snapshot) -> SnapshotDiff {
+    let old_map: Map<str, u64> = Map.new()
+    for i in 0..old_snap.elements.len() {
+        old_map.insert(old_snap.elements[i].ref_id.clone(), i)
+    }
+    let new_map: Map<str, u64> = Map.new()
+    for i in 0..new_snap.elements.len() {
+        new_map.insert(new_snap.elements[i].ref_id.clone(), i)
+    }
+
+    let added: Vec<A11yElement> = []
+    let removed: Vec<A11yElement> = []
+    let changed: Vec<A11yElement> = []
+
+    for i in 0..new_snap.elements.len() {
+        let ne = new_snap.elements[i]
+        if old_map.get_view(ne.ref_id) is .Some(oi) {
+            let oe = old_snap.elements[oi]
+            if oe.states != ne.states || oe.value != ne.value {
+                changed.push(ne.clone())
+            }
+        } else {
+            added.push(ne.clone())
+        }
+    }
+    for i in 0..old_snap.elements.len() {
+        let oe = old_snap.elements[i]
+        if !new_map.contains(oe.ref_id) {
+            removed.push(oe.clone())
+        }
+    }
+
+    SnapshotDiff { added, removed, changed }
+}
+
+/// Format an agent-facing observe view (diff against previous snapshot unless full or larger than full).
+pub fn format_observe_view(prev_opt: Option<Snapshot>, current: Snapshot, full: bool) -> str {
+    let full_text = render_snapshot(current, 400)
+    if full {
+        return full_text
+    }
+    let .Some(prev) = prev_opt else {
+        return full_text
+    }
+    let d = diff_snapshots(prev, current)
+    let lines: Vec<str> = []
+    for e in d.added {
+        if lines.len() >= 400 { break }
+        lines.push("+ ${format_element_line(e)}")
+    }
+    for e in d.removed {
+        if lines.len() >= 400 { break }
+        lines.push("- ${format_element_line(e)}")
+    }
+    for e in d.changed {
+        if lines.len() >= 400 { break }
+        lines.push("~ ${format_element_line(e)}")
+    }
+    if lines.is_empty() {
+        return "(no change)"
+    }
+    let diff_text = std.text.join(lines, "\n")
+    if diff_text.len() > full_text.len() {
+        return full_text
+    }
+    diff_text
+}
+
+/// Find the first element matching optional role and case-insensitive substring of name.
+pub fn find_element(snap: Snapshot, role: Option<str>, name_contains: Option<str>) -> Option<A11yElement> {
+    let needle: Option<str> = if name_contains is .Some(nc) {
+        .Some(std.text.ascii_lower_str(nc))
+    } else {
+        .None
+    }
+    for e in snap.elements {
+        if role is .Some(r) {
+            if e.role != r { continue }
+        }
+        if needle is .Some(nc) {
+            if !std.text.ascii_lower_str(e.name).contains(nc) { continue }
+        }
+        return .Some(e.clone())
+    }
+    .None
+}
+
+/// Search across ALL elements in the full AX snapshot (not just the rendered 400-element slice).
+/// Splits `query` into whitespace-separated tokens; every token must match name, role, or value (case-insensitive).
+/// Returns formatted matching lines plus up to 1 sibling context line around each hit.
+pub fn search_snapshot(snap: Snapshot, query: str, role_opt: Option<str>, limit: u64) -> str {
+    let tokens_raw = std.text.split_whitespace(std.text.ascii_lower_str(query))
+    let role_filter: Option<str> = if role_opt is .Some(r) {
+        let tr = std.text.ascii_lower_str(r.trim())
+        if tr.is_empty() { .None } else { .Some(tr) }
+    } else {
+        .None
+    }
+
+    let matched_indices: Vec<u64> = []
+    for i in 0..snap.elements.len() {
+        let e = snap.elements[i]
+        if role_filter is .Some(rf) {
+            if std.text.ascii_lower_str(e.role) != rf {
+                continue
+            }
+        }
+        let hay_b = std.bytes.Bytes.new()
+        hay_b.push_str(e.role)
+        hay_b.push_byte(' ')
+        hay_b.push_str(e.name)
+        if e.value is .Some(v) {
+            hay_b.push_byte(' ')
+            hay_b.push_str(v)
+        }
+        let hay = std.text.ascii_lower_str(hay_b.to_str() ?? "")
+        let all_match = for tok in tokens_raw {
+            if !hay.contains(tok) {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_match {
+            matched_indices.push(i)
+            if matched_indices.len() >= limit {
+                break
+            }
+        }
+    }
+
+    if matched_indices.is_empty() {
+        return "(no matches across ${snap.elements.len()} elements)"
+    }
+
+    let out: Vec<str> = []
+    let emitted: Set<u64> = Set.new()
+    for idx in matched_indices {
+        if idx > 0 && !emitted.contains(idx - 1) {
+            let _ = emitted.insert(idx - 1)
+            out.push("  ${format_element_line(snap.elements[idx - 1])}")
+        }
+        if !emitted.contains(idx) {
+            let _ = emitted.insert(idx)
+            out.push("> ${format_element_line(snap.elements[idx])}")
+        }
+        if idx + 1 < snap.elements.len() && !emitted.contains(idx + 1) {
+            let _ = emitted.insert(idx + 1)
+            out.push("  ${format_element_line(snap.elements[idx + 1])}")
+        }
+    }
+    let header = "Found ${matched_indices.len()} match(es) across ${snap.elements.len()} elements:"
+    "$header\n${std.text.join(out, "\n")}"
+}
+
+test "search_snapshot finds matches beyond render cap with sibling context" {
+    let els: Vec<A11yElement> = []
+    for i in 0..500u64 {
+        els.push(A11yElement {
+            ref_id: "e00$i",
+            role: "link",
+            name: "Filler Item $i",
+            states: [],
+            value: .None,
+            backend_id: .Some(i.to_i64()),
+            landmark: "",
+        })
+    }
+    els.push(A11yElement {
+        ref_id: "e999999",
+        role: "button",
+        name: "Insignia Powered USB Hub Add to Cart",
+        states: [],
+        value: .None,
+        backend_id: .Some(999),
+        landmark: "main",
+    })
+    let snap = Snapshot { elements: els, taken_at_ns: 0 }
+    let res = search_snapshot(snap, "insignia cart", .Some("button"), 10)
+    assert res.contains("Found 1 match(es) across 501 elements:")
+    assert res.contains("> [e999999] button \"Insignia Powered USB Hub Add to Cart\"")
+}
+
+test "make_stable_ref matches Python sha1 ref format" {
+    let r1 = make_stable_ref("button", "Submit", 1)
+    let r2 = make_stable_ref("button", "Submit", 2)
+    assert r1.starts_with("e")
+    assert r1.len() == 7
+    assert r2 == "${r1}-2"
+    assert r1 == make_stable_ref("button", "Submit", 1)
+}
+
+test "build_snapshot ranks main landmark ahead of sidebar complementary" {
+    let raw_json = """
+        {
+          "nodes": [
+            {"nodeId": "1", "role": {"value": "RootWebArea"}, "name": {"value": "RT"}, "childIds": ["2", "4"]},
+            {"nodeId": "2", "role": {"value": "complementary"}, "name": {"value": "Sidebar"}, "childIds": ["3"]},
+            {"nodeId": "3", "role": {"value": "heading"}, "name": {"value": "The Man with the Bag 24%"}},
+            {"nodeId": "4", "role": {"value": "main"}, "name": {"value": "Main"}, "childIds": ["5"]},
+            {"nodeId": "5", "role": {"value": "heading"}, "name": {"value": "Oppenheimer 91%"}}
+          ]
+        }
+    """
+    let parsed = std.json.Value.parse(raw_json)?
+    let nodes: Vec<RawAxNode> = []
+    parse_ax_tree_nodes(0, parsed, mut nodes)
+    let snap = build_snapshot(nodes, 1000)
+    let rendered = render_snapshot(snap, 400)
+    let lines = rendered.lines()
+    assert lines.len() >= 2
+    assert lines[0].contains("Oppenheimer 91%")
+}
+
+test "find_consent_dismiss_ref detects cookie banner button" {
+    let raw_json = """
+        {
+          "nodes": [
+            {"nodeId": "1", "role": {"value": "dialog"}, "name": {"value": "Cookie Preferences"}, "childIds": ["2"]},
+            {"nodeId": "2", "role": {"value": "button"}, "name": {"value": "Accept All Cookies"}}
+          ]
+        }
+    """
+    let parsed = std.json.Value.parse(raw_json)?
+    let nodes: Vec<RawAxNode> = []
+    parse_ax_tree_nodes(0, parsed, mut nodes)
+    let snap = build_snapshot(nodes, 1000)
+    assert find_consent_dismiss_ref(snap).is_some()
+}
+
+test "build_snapshot filters roles, promotes digit StaticText, and diffs cleanly" {
+    let raw_json = """
+        {
+          "nodes": [
+            {"nodeId": "1", "role": {"value": "RootWebArea"}, "name": {"value": "Shop"}},
+            {"nodeId": "2", "role": {"value": "heading"}, "name": {"value": "Insignia USB Hub"}, "backendDOMNodeId": 10},
+            {"nodeId": "3", "role": {"value": "StaticText"}, "name": {"value": "In stock"}, "backendDOMNodeId": 11},
+            {"nodeId": "4", "role": {"value": "StaticText"}, "name": {"value": "$$24.99"}, "backendDOMNodeId": 12},
+            {"nodeId": "5", "role": {"value": "button"}, "name": {"value": "Add to Cart"}, "backendDOMNodeId": 13, "properties": [{"name": "disabled", "value": {"value": false}}]},
+            {"nodeId": "6", "role": {"value": "link"}, "name": {"value": "Details"}, "backendDOMNodeId": 14}
+          ]
+        }
+    """
+    let parsed = std.json.Value.parse(raw_json)?
+    let nodes: Vec<RawAxNode> = []
+    parse_ax_tree_nodes(0, parsed, mut nodes)
+    let snap = build_snapshot(nodes, 1000)
+
+    assert snap.elements.len() == 4
+    assert snap.elements[0].role == "heading"
+    assert snap.elements[1].role == "text"
+    assert snap.elements[1].name == "$$24.99"
+
+    let rendered = render_snapshot(snap, 400)
+    assert rendered.contains("heading \"Insignia USB Hub\"")
+    assert rendered.contains("text \"$$24.99\"")
+    assert rendered.contains("button \"Add to Cart\"")
+
+    let view = format_observe_view(.Some(snap.clone()), snap, false)
+    assert view == "(no change)"
+}

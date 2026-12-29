@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-12 -12 1380 340" fill="#dc1f3a">
+  <title>Vessel</title>
+  <filter id="ink" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB">
+    <feTurbulence type="fractalNoise" baseFrequency="0.0035 0.0045" numOctaves="2" seed="7" result="n"/>
+    <feDisplacementMap in="SourceGraphic" in2="n" scale="11" xChannelSelector="R" yChannelSelector="G"/>
+  </filter>
+  <g filter="url(#ink)">
+    <!-- Minimal organic vessel / drop-conduit emblem echoing blood.svg -->
+    <path d="M126 18 C126 18 228 158 228 222 C228 281 182 322 126 322 C70 322 24 281 24 222 C24 158 126 18 126 18 Z M126 98 C98 150 74 192 74 222 C74 252 97 274 126 274 C155 274 178 252 178 222 C178 192 154 150 126 98 Z"/>
+    <!-- Condensed heavy editorial VESSEL wordmark -->
+    <path d="M292 12 H360 L398 232 L436 12 H504 L440 318 H356 Z"/>
+    <path d="M524 12 H668 V68 H592 V134 H656 V188 H592 V262 H672 V318 H524 Z"/>
+    <path d="M694 226 H760 V248 C760 264 768 272 782 272 C796 272 804 264 804 246 C804 224 792 212 762 192 C718 164 696 138 696 86 C696 32 730 6 786 6 C842 6 870 34 870 90 V106 H804 V88 C804 70 796 62 784 62 C772 62 764 70 764 84 C764 104 776 116 808 136 C854 166 874 192 874 242 C874 296 840 324 782 324 C724 324 694 294 694 242 Z"/>
+    <path d="M898 226 H964 V248 C964 264 972 272 986 272 C1000 272 1008 264 1008 246 C1008 224 996 212 966 192 C922 164 900 138 900 86 C900 32 934 6 990 6 C1046 6 1074 34 1074 90 V106 H1008 V88 C1008 70 1000 62 988 62 C976 62 968 70 968 84 C968 104 980 116 1012 136 C1058 166 1078 192 1078 242 C1078 296 1044 324 986 324 C928 324 898 294 898 242 Z"/>
+    <path d="M1102 12 H1246 V68 H1170 V134 H1234 V188 H1170 V262 H1250 V318 H1102 Z"/>
+    <path d="M1274 12 H1342 V262 H1364 V318 H1274 Z"/>
+  </g>
+</svg>

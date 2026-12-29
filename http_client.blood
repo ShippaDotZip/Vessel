@@ -1,0 +1,414 @@
+namespace vessel
+
+/// Parsed URL components for local HTTP/WS connections and agent URL validation.
+@derive(std.Eq, std.Show)
+pub struct ParsedUrl {
+    pub scheme: str
+    pub host: str
+    pub port: u16
+    pub netloc: str
+    pub path: str
+    pub path_and_query: str
+}
+
+/// Parse an http://, https://, ws://, or wss:// URL into its components.
+pub fn parse_url(raw: str) -> ParsedUrl fails { VesselError } {
+    let sep_pos = raw.find("://") catch {
+        NotFound { .. } => fail err("invalid URL (missing scheme): $raw")
+    }
+    let scheme_v: view str = raw[0..sep_pos]
+    let scheme = std.text.ascii_lower_str(scheme_v.to_owned())
+    let rest_start = sep_pos + 3
+    let rest_v: view str = raw[rest_start..]
+    let rest = rest_v.to_owned()
+
+    // Authority runs until '/', '?', or '#'
+    let auth_end = rest.len()
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c == '/' || c == '?' || c == '#' {
+            auth_end = i
+            break
+        }
+    }
+    let netloc_v: view str = rest[0..auth_end]
+    let netloc = netloc_v.to_owned()
+
+    // Extract path_and_query (strip fragment '#')
+    let tail_v: view str = rest[auth_end..]
+    let tail = tail_v.to_owned()
+    let frag_end = tail.len()
+    for i in 0..tail.len() {
+        if tail.byte(i) == '#' {
+            frag_end = i
+            break
+        }
+    }
+    let pq_raw_v: view str = tail[0..frag_end]
+    let pq_raw = pq_raw_v.to_owned()
+    let path_and_query = if pq_raw.is_empty() {
+        "/"
+    } else if pq_raw.byte(0) == '?' {
+        let b = std.bytes.Bytes.new()
+        b.push_byte('/')
+        b.push_str(pq_raw)
+        b.to_str() ?? "/"
+    } else {
+        pq_raw
+    }
+
+    // Path only (before '?')
+    let q_pos = path_and_query.len()
+    for i in 0..path_and_query.len() {
+        if path_and_query.byte(i) == '?' {
+            q_pos = i
+            break
+        }
+    }
+    let path_v: view str = path_and_query[0..q_pos]
+    let path = path_v.to_owned()
+
+    // Default port by scheme
+    let default_port: u16 = if scheme == "https" || scheme == "wss" { 443 } else { 80 }
+
+    // Parse host and optional :port from netloc (handle IPv6 [::1]:port too)
+    let host = netloc.clone()
+    let port: u16 = default_port
+    if !netloc.is_empty() && netloc.byte(0) == '[' {
+        let close = netloc.find("]") catch {
+            NotFound { .. } => fail err("invalid IPv6 URL host: $raw")
+        }
+        let hv: view str = netloc[1..close]
+        host = hv.to_owned()
+        if close + 1 < netloc.len() && netloc.byte(close + 1) == ':' {
+            let pv: view str = netloc[(close + 2)..]
+            let p64 = std.num.parse_u64(pv.to_owned()) catch {
+                _ => fail err("invalid port in URL: $raw")
+            }
+            if p64 == 0 || p64 > 65535 {
+                fail err("port out of range in URL: $raw")
+            }
+            port = p64.to_u16()
+        }
+    } else {
+        let colon_opt: Option<u64> = .None
+        for i in 0..netloc.len() {
+            if netloc.byte(i) == ':' {
+                colon_opt = .Some(i)
+            }
+        }
+        if colon_opt is .Some(ci) {
+            let hv: view str = netloc[0..ci]
+            host = hv.to_owned()
+            let pv: view str = netloc[(ci + 1)..]
+            let p64 = std.num.parse_u64(pv.to_owned()) catch {
+                _ => fail err("invalid port in URL: $raw")
+            }
+            if p64 == 0 || p64 > 65535 {
+                fail err("port out of range in URL: $raw")
+            }
+            port = p64.to_u16()
+        }
+    }
+
+    ParsedUrl { scheme, host, port, netloc, path, path_and_query }
+}
+
+/// HTTP response returned by the minimal HTTP/1.1 client.
+pub struct HttpResponse {
+    pub status: u16
+    pub body: str
+}
+
+/// Resolve host:port into a SocketAddr (fast path for localhost/IPv4, DNS fallback).
+pub fn resolve_socket_addr(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { VesselError } {
+    if host == "127.0.0.1" || host == "localhost" {
+        return std.sys.SocketAddr.localhost(port)
+    }
+    if (try std.sys.Ipv4Addr.parse(host)).ok() is .Some(ip) {
+        return std.sys.SocketAddr.v4(ip, port)
+    }
+    let addrs = std.sys.Dns.resolve(host) catch {
+        _ => fail err("DNS resolve failed for host: $host")
+    }
+    for a in addrs {
+        if (try std.sys.Ipv4Addr.parse(a)).ok() is .Some(ip) {
+            return std.sys.SocketAddr.v4(ip, port)
+        }
+    }
+    fail err("no IPv4 address resolved for host: $host")
+}
+
+/// Find `\r\n\r\n` separator in raw HTTP response bytes.
+pub fn find_header_end(data: [u8]) -> Option<u64> {
+    if data.len() < 4 {
+        return .None
+    }
+    let limit = data.len() - 3
+    for i in 0..limit {
+        if data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Decode an HTTP/1.1 Transfer-Encoding: chunked body.
+pub fn decode_chunked(raw: [u8]) -> Vec<u8> fails { VesselError } {
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while pos < raw.len() {
+        // Find CRLF ending chunk size line
+        let line_end: Option<u64> = .None
+        let j = pos
+        while j + 1 < raw.len() {
+            if raw[j] == '\r' && raw[j + 1] == '\n' {
+                line_end = .Some(j)
+                break
+            }
+            j += 1
+        }
+        let .Some(le) = line_end else {
+            break
+        }
+        // Parse hex chunk size (ignore chunk extensions after ';')
+        let size: u64 = 0
+        let saw_digit = false
+        for k in pos..le {
+            let b = raw[k]
+            if b == ';' {
+                break
+            }
+            if b == ' ' || b == '\t' {
+                continue
+            }
+            if std.enc.hex_nibble(b) is .Some(nib) {
+                size = size * 16 + nib.to_u64()
+                saw_digit = true
+            } else {
+                fail err("invalid hex digit in chunked HTTP body")
+            }
+        }
+        if !saw_digit {
+            fail err("empty chunk size in chunked HTTP body")
+        }
+        pos = le + 2
+        if size == 0 {
+            break
+        }
+        if pos + size > raw.len() {
+            // Partial chunk at EOF: take what is available
+            let avail = raw.len() - pos
+            out.push_bytes(raw[pos..(pos + avail)])
+            break
+        }
+        out.push_bytes(raw[pos..(pos + size)])
+        pos += size
+        if pos + 1 < raw.len() && raw[pos] == '\r' && raw[pos + 1] == '\n' {
+            pos += 2
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parse HTTP/1.1 response bytes (status, Content-Length / chunked handling).
+pub fn parse_http_response(raw: [u8]) -> HttpResponse fails { VesselError } {
+    let .Some(hdr_end) = find_header_end(raw) else {
+        fail err("malformed HTTP response: missing header terminator")
+    }
+    let hdr_str = std.text.from_utf8_slice(raw[0..hdr_end]) catch {
+        _ => fail err("invalid UTF-8 in HTTP headers")
+    }
+    let lines = hdr_str.split("\r\n")
+    if lines.is_empty() {
+        fail err("empty HTTP status line")
+    }
+    let status_parts = lines[0].split(" ")
+    if status_parts.len() < 2 {
+        fail err("malformed HTTP status line: ${lines[0]}")
+    }
+    let status_u64 = std.num.parse_u64(status_parts[1]) catch {
+        _ => fail err("invalid HTTP status code: ${status_parts[1]}")
+    }
+    let status = status_u64.to_u16()
+
+    let is_chunked = false
+    for i in 1..lines.len() {
+        let lower = std.text.ascii_lower_str(lines[i])
+        if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+            is_chunked = true
+        }
+    }
+
+    let body_start = hdr_end + 4
+    let body_slice = raw[body_start..]
+    let body_str = if is_chunked {
+        let decoded = decode_chunked(body_slice)?
+        std.text.from_utf8_lossy(decoded)
+    } else {
+        std.text.from_utf8_lossy(body_slice)
+    }
+    HttpResponse { status, body: body_str }
+}
+
+/// Check if HTTP headers specify Content-Length or Transfer-Encoding: chunked.
+priv fn parse_header_framing(hdr_bytes: [u8]) -> (Option<u64>, bool) {
+    let hdr_str = std.text.from_utf8_lossy(hdr_bytes)
+    let lines = hdr_str.split("\r\n")
+    let content_len: Option<u64> = .None
+    let is_chunked = false
+    for i in 1..lines.len() {
+        let lower = std.text.ascii_lower_str(lines[i])
+        if lower.starts_with("content-length:") {
+            let val_v: view str = lines[i][15..]
+            if (try std.num.parse_u64(val_v.to_owned().trim())).ok() is .Some(n) {
+                content_len = .Some(n)
+            }
+        } else if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+            is_chunked = true
+        }
+    }
+    (content_len, is_chunked)
+}
+
+/// Check if a chunked body buffer already ends with the zero-length terminator (`0\r\n\r\n`).
+priv fn chunked_complete(body: [u8]) -> bool {
+    if body.len() < 5 {
+        return false
+    }
+    let n = body.len()
+    if body[n - 5] == '0' && body[n - 4] == '\r' && body[n - 3] == '\n' && body[n - 2] == '\r' && body[n - 1] == '\n' {
+        if n == 5 {
+            return true
+        }
+        return body[n - 6] == '\n'
+    }
+    false
+}
+
+/// Send an HTTP/1.1 request over TCP and read the full response (stopping as soon as Content-Length or final chunk arrives).
+pub fn http_request(
+    method: str,
+    host: str,
+    port: u16,
+    path: str,
+    content_type: Option<str>,
+    body: str,
+    timeout_secs: i64,
+) -> HttpResponse needs { std.sys.Net, std.sys.Dns } fails { VesselError } {
+    let addr = resolve_socket_addr(host, port)?
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: timeout_secs, nsec: 0 })) catch {
+        e => fail err("HTTP connect failed ($host:$port): ${e.path}")
+    }
+
+    let req = std.bytes.Bytes.new()
+    req.push_str(method)
+    req.push_byte(' ')
+    req.push_str(path)
+    req.push_str(" HTTP/1.1\r\nHost: ")
+    req.push_str(host)
+    req.push_byte(':')
+    req.push_u64(port.to_u64())
+    req.push_str("\r\nConnection: close\r\n")
+    if content_type is .Some(ct) {
+        req.push_str("Content-Type: ")
+        req.push_str(ct)
+        req.push_str("\r\n")
+    }
+    if !body.is_empty() {
+        req.push_str("Content-Length: ")
+        req.push_u64(body.len())
+        req.push_str("\r\n")
+    }
+    req.push_str("\r\n")
+    if !body.is_empty() {
+        req.push_str(body)
+    }
+
+    let send_res = try std.sys.Net.send(fd, req)
+    if send_res is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        fail err("HTTP send failed ($host:$port$path)")
+    }
+
+    let resp = std.bytes.Bytes.new()
+    let read_err = false
+    let hdr_end_opt: Option<u64> = .None
+    let content_len: Option<u64> = .None
+    let is_chunked = false
+
+    loop () {
+        let n_res = try std.sys.Net.recv_upto(fd, mut resp, 65536)
+        match n_res {
+            .Ok(0) => break
+            .Ok(_) => {
+                if hdr_end_opt is .None {
+                    hdr_end_opt = find_header_end(resp.view_of())
+                    if hdr_end_opt is .Some(he) {
+                        let (cl, ch) = parse_header_framing(resp.view_of()[0..he])
+                        content_len = cl
+                        is_chunked = ch
+                    }
+                }
+                if hdr_end_opt is .Some(he) {
+                    let body_start = he + 4
+                    if content_len is .Some(cl) {
+                        if resp.len() >= body_start + cl {
+                            break
+                        }
+                    } else if is_chunked {
+                        if resp.len() > body_start && chunked_complete(resp.view_of()[body_start..]) {
+                            break
+                        }
+                    }
+                }
+                continue()
+            }
+            .Err(_) => {
+                read_err = true
+                break
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    if read_err && resp.is_empty() {
+        fail err("HTTP recv failed ($host:$port$path)")
+    }
+    parse_http_response(resp.view_of())?
+}
+
+pub fn http_get(host: str, port: u16, path: str, timeout_secs: i64) -> HttpResponse needs { std.sys.Net, std.sys.Dns } fails { VesselError } {
+    http_request("GET", host, port, path, .None, "", timeout_secs)?
+}
+
+pub fn http_post_json(host: str, port: u16, path: str, json_body: str, timeout_secs: i64) -> HttpResponse needs { std.sys.Net, std.sys.Dns } fails { VesselError } {
+    http_request("POST", host, port, path, .Some("application/json"), json_body, timeout_secs)?
+}
+
+test "parse_url parses http, https, and ws urls" {
+    let u1 = parse_url("ws://127.0.0.1:9333/devtools/browser/abc-123")?
+    assert u1.scheme == "ws"
+    assert u1.host == "127.0.0.1"
+    assert u1.port == 9333
+    assert u1.path == "/devtools/browser/abc-123"
+
+    let u2 = parse_url("https://www.bestbuy.com/site/searchpage.jsp?st=usb+hub#top")?
+    assert u2.scheme == "https"
+    assert u2.host == "www.bestbuy.com"
+    assert u2.port == 443
+    assert u2.netloc == "www.bestbuy.com"
+    assert u2.path == "/site/searchpage.jsp"
+    assert u2.path_and_query == "/site/searchpage.jsp?st=usb+hub"
+}
+
+test "parse_http_response handles plain and chunked bodies" {
+    let raw = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}"
+    let r = parse_http_response(raw)?
+    assert r.status == 200
+    assert r.body == "{\"ok\":true}"
+
+    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+    let r2 = parse_http_response(chunked)?
+    assert r2.status == 200
+    assert r2.body == "hello world"
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "vessel"
+    version: "1.6.0"
+    entry: "vessel.main"
+}

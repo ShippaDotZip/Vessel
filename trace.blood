@@ -1,0 +1,174 @@
+namespace vessel
+
+/// One recorded agent step stored as a JSONL line for deterministic offline replay.
+pub struct TraceStep {
+    pub step: u64
+    pub task: str
+    pub start_url: str
+    pub url: str
+    pub view: str
+    pub reply: str
+    pub expected_status: str
+}
+
+/// Encode a single TraceStep as one compact JSONL line (with trailing newline).
+pub fn encode_trace_step(ts: TraceStep) -> str {
+    let b = std.bytes.Bytes.with_capacity(ts.view.len() + ts.reply.len() + 256)
+    b.push_str("{\"step\":")
+    b.push_u64(ts.step)
+    b.push_str(",\"task\":")
+    json_push_quoted(mut b, ts.task)
+    b.push_str(",\"start_url\":")
+    json_push_quoted(mut b, ts.start_url)
+    b.push_str(",\"url\":")
+    json_push_quoted(mut b, ts.url)
+    b.push_str(",\"view\":")
+    json_push_quoted(mut b, ts.view)
+    b.push_str(",\"reply\":")
+    json_push_quoted(mut b, ts.reply)
+    b.push_str(",\"expected_status\":")
+    json_push_quoted(mut b, ts.expected_status)
+    b.push_str("}\n")
+    b.to_str() ?? "{}\n"
+}
+
+/// Append a JSONL trace line to `path` (creating or extending the file).
+pub fn append_trace_line(path: str, line: str) needs { std.sys.Fs } {
+    let existing_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let existing = existing_opt ?? ""
+    let b = std.bytes.Bytes.with_capacity(existing.len() + line.len())
+    b.push_str(existing)
+    b.push_str(line)
+    if (try b.to_str()).ok() is .Some(full) {
+        let _ = (try std.sys.write_text(path, full)).is_ok()
+    }
+}
+
+/// Summary produced by replaying a JSONL trace file offline without Chrome.
+@derive(std.Eq, std.Show, Copy)
+pub struct ReplayReport {
+    pub total_steps: u64
+    pub parsed_actions: u64
+    pub verified_answers: u64
+    pub blocked_answers: u64
+    pub blocked_gotos: u64
+    pub mismatches: u64
+}
+
+/// Deterministically replay a recorded JSONL trace string through Vessel's parser, URL guardrail, and entity verifier.
+pub fn replay_trace_text(jsonl: str) -> ReplayReport {
+    let lines = jsonl.lines()
+    let total_steps: u64 = 0
+    let parsed_actions: u64 = 0
+    let verified_answers: u64 = 0
+    let blocked_answers: u64 = 0
+    let blocked_gotos: u64 = 0
+    let mismatches: u64 = 0
+    let seen_views: Vec<str> = []
+
+    for raw in lines {
+        let line = raw.trim()
+        if line.is_empty() {
+            continue
+        }
+        let parsed_res = try std.json.Value.parse(line)
+        let .Ok(obj) = parsed_res else { continue }
+        total_steps += 1
+
+        let start_url = if obj.get_view("start_url") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let url = if obj.get_view("url") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let view = if obj.get_view("view") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let reply = if obj.get_view("reply") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let expected = if obj.get_view("expected_status") is .Some(v) { v.as_str() ?? "" } else { "" }
+
+        seen_views.push(view.clone())
+        let full_view = std.text.join(seen_views, "\n")
+
+        let actual_status = if parse_agent_action(reply) is .Some(act) {
+            parsed_actions += 1
+            if act.action == "answer" {
+                let v_err = verify_answer(VerifyInput {
+                    answer_text: act.text,
+                    evidence: act.evidence,
+                    full_view: full_view.clone(),
+                    current_view: view.clone(),
+                })
+                if v_err.is_none() {
+                    verified_answers += 1
+                    "verified"
+                } else {
+                    blocked_answers += 1
+                    "blocked_answer"
+                }
+            } else if act.action == "goto" {
+                let g_err = check_goto_allowed(GotoCheck {
+                    target_url: act.url,
+                    current_url: url,
+                    start_url,
+                    current_view: view,
+                    error_count: 0,
+                })
+                if g_err.is_none() {
+                    "allowed_goto"
+                } else {
+                    blocked_gotos += 1
+                    "blocked_goto"
+                }
+            } else {
+                act.action
+            }
+        } else {
+            "unparseable"
+        }
+
+        if !expected.is_empty() && expected != actual_status {
+            mismatches += 1
+        }
+    }
+
+    ReplayReport {
+        total_steps,
+        parsed_actions,
+        verified_answers,
+        blocked_answers,
+        blocked_gotos,
+        mismatches,
+    }
+}
+
+/// Load and deterministically replay a JSONL trace file from disk (zero Chrome/network I/O).
+pub fn replay_trace_file(path: str) -> ReplayReport needs { std.sys.Fs } fails { VesselError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail err("failed to read trace file $path")
+        std.Malformed { .. } => fail err("trace file $path is not valid UTF-8")
+    }
+    replay_trace_text(text)
+}
+
+test "trace encode and deterministic offline replay verify answers and guardrails" {
+    let s1 = encode_trace_step(TraceStep {
+        step: 0,
+        task: "Cheapest flight",
+        start_url: "https://www.google.com/travel/flights?q=tpa+ord",
+        url: "https://www.google.com/travel/flights?q=tpa+ord",
+        view: "[e1] text \"Cheapest from 122 US dollars\"",
+        reply: "{\"action\":\"answer\",\"text\":\"$$122\",\"evidence\":\"Cheapest from 122 US dollars\"}",
+        expected_status: "verified",
+    })
+    let s2 = encode_trace_step(TraceStep {
+        step: 1,
+        task: "Block invented URL",
+        start_url: "https://www.bestbuy.com/site/searchpage.jsp?st=hub",
+        url: "https://www.bestbuy.com/site/searchpage.jsp?st=hub",
+        view: "[e2] link \"Hub\"",
+        reply: "{\"action\":\"goto\",\"url\":\"https://www.bestbuy.com/site/fake-product\"}",
+        expected_status: "blocked_goto",
+    })
+    let combined = "$s1$s2"
+    let rep = replay_trace_text(combined)
+    assert rep.total_steps == 2
+    assert rep.parsed_actions == 2
+    assert rep.verified_answers == 1
+    assert rep.blocked_gotos == 1
+    assert rep.mismatches == 0
+}

@@ -1,0 +1,121 @@
+namespace vessel
+
+/// Unified error type for Vessel operations (CDP, HTTP, WebSocket, browser, agent, MCP).
+@derive(std.Eq, std.Show)
+pub struct VesselError {
+    pub message: str
+}
+
+pub fn err(msg: str) -> VesselError {
+    VesselError { message: msg.clone() }
+}
+
+/// Write UTF-8 text to stdout, reporting unexpected I/O errors to stderr while tolerating broken pipes.
+pub fn write_stdout(s: str) needs { std.sys.Stdio } {
+    let ok = std.sys.Stdio.write_out_or_broken_pipe(s) catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("stdout write error: $path")
+            false
+        }
+    }
+    let _ = ok
+}
+
+/// Safe UTF-8 prefix truncation (at most `max_bytes` bytes on a char boundary).
+pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    let v: view str = s[0..cut]
+    v.to_owned()
+}
+
+/// Safe UTF-8 prefix truncation by Unicode scalar count (matching Python `s[:n]`).
+pub fn truncate_chars(s: str, max_chars: u64) -> str {
+    if s.len() <= max_chars {
+        return s.clone()
+    }
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos < s.len() && count < max_chars {
+        let d = std.text.decode_char(s, pos)
+        let step = if d.len == 0 { 1u64 } else { d.len }
+        pos += step
+        count += 1
+    }
+    if pos >= s.len() {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(pos)
+    let v: view str = s[0..cut]
+    v.to_owned()
+}
+
+/// Check if an ASCII byte is a digit '0'..'9'.
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Check if an ASCII byte is lowercase/uppercase letter or digit.
+pub fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+/// Append a JSON-escaped string (with surrounding double quotes) to Bytes.
+pub fn json_push_quoted(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str(mut out, s)
+}
+
+/// Format elapsed nanoseconds as seconds with 2 decimal places (e.g. `3.32`).
+pub fn format_secs_2(elapsed_ns: u64) -> str {
+    let cs = (elapsed_ns + 5_000_000) / 10_000_000
+    let whole = cs / 100
+    let frac = cs % 100
+    let b = std.bytes.Bytes.new()
+    b.push_u64(whole)
+    b.push_byte('.')
+    if frac < 10 {
+        b.push_byte('0')
+    }
+    b.push_u64(frac)
+    b.to_str() ?? "0.00"
+}
+
+/// Format elapsed nanoseconds as seconds with 1 decimal place (e.g. `3.3`).
+pub fn format_secs_1(elapsed_ns: u64) -> str {
+    let ds = (elapsed_ns + 50_000_000) / 100_000_000
+    let whole = ds / 10
+    let frac = ds % 10
+    let b = std.bytes.Bytes.new()
+    b.push_u64(whole)
+    b.push_byte('.')
+    b.push_u64(frac)
+    b.to_str() ?? "0.0"
+}
+
+/// Resolve an environment variable checking the VESSEL_* name first, then A11Y_* alias.
+pub fn env_compat(primary: str, legacy: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty(primary) is .Some(v) {
+        return .Some(v)
+    }
+    std.sys.Env.var_non_empty(legacy)
+}
+
+/// Return the user's home directory path (USERPROFILE on Windows, HOME on POSIX).
+pub fn home_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("USERPROFILE") is .Some(v) {
+        return v
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(v) {
+        return v
+    }
+    "."
+}
+
+test "truncate_chars preserves ascii and utf8" {
+    assert truncate_chars("hello world", 5) == "hello"
+    assert truncate_chars("short", 10) == "short"
+    assert format_secs_2(3_324_000_000) == "3.32"
+    assert format_secs_1(3_324_000_000) == "3.3"
+}
