@@ -1,8 +1,8 @@
-"""Vessel v1.6.0 — Portable Live Chrome CDP End-to-End Test Suite.
+"""Vessel v1.6.1 — Portable Live Chrome CDP End-to-End Test Suite.
 
 Zero external Python dependencies (stdlib only). Tests Vessel's real Chrome CDP engine
 end-to-end across all v1.0–v1.6 features:
-  1. MCP initialize (v1.6.0) & all 26 tools + --ephemeral zero-leak cleanup
+  1. MCP initialize (v1.6.1) & all 26 tools + --ephemeral zero-leak cleanup
   2. Pre-click overlay hit-test with dismiss-button hint
   3. JS dialogs (alert, confirm dismiss/accept, prompt text, beforeunload)
   4. File download capture (set_dir, click, wait, list, on-disk verification)
@@ -302,11 +302,11 @@ def main():
         return res["content"][0]
 
     try:
-        # 1. MCP v1.6.0 & 26 tools
+        # 1. MCP v1.6.1 & 26 tools
         init = call("initialize")
-        assert init["serverInfo"]["version"] == "1.6.0", init
+        assert init["serverInfo"]["version"] == "1.6.1", init
         assert len(call("tools/list")["tools"]) == 26
-        print("[PASS] 1. MCP v1.6.0 initialized (26 tools, --ephemeral)")
+        print("[PASS] 1. MCP v1.6.1 initialized (26 tools, --ephemeral)")
 
         # 2. Pre-click overlay hit-test + dismiss hint
         v = tool("goto", {"url": f"{base}/overlay"})["text"]
@@ -420,7 +420,7 @@ def main():
     srv_main.shutdown()
     srv_iframe.shutdown()
     shutil.rmtree(tmp_root, ignore_errors=True)
-    print("\nALL 13 VESSEL v1.6.0 E2E CHECKS PASSED!")
+    print("\nALL 13 VESSEL v1.6.1 E2E CHECKS PASSED!")
 
 
 if __name__ == "__main__":

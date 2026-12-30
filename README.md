@@ -51,7 +51,7 @@ Firefox and WebKit (Chromium/Chrome CDP only), closed Shadow DOM piercing, autom
 
 ### Quick install (Windows prebuilt binary)
 
-Download `vessel.exe` from [GitHub Releases (`v1.6.0`)](https://github.com/ShippaDotZip/Vessel/releases/latest):
+Download `vessel.exe` from [GitHub Releases (`v1.6.1`)](https://github.com/ShippaDotZip/Vessel/releases/latest):
 
 ```cmd
 mkdir "%USERPROFILE%\.vessel\bin" 2>nul & curl.exe -fsSL -o "%USERPROFILE%\.vessel\bin\vessel.exe" https://github.com/ShippaDotZip/Vessel/releases/latest/download/vessel.exe && "%USERPROFILE%\.vessel\bin\vessel.exe" version && echo PATH=%USERPROFILE%\.vessel\bin\vessel.exe
@@ -108,7 +108,7 @@ Exposes **26 tools**: `goto`, `observe`, `find`, `click`, `click_selector`, `cli
 
 | File | Role |
 |---|---|
-| `package.blood` | Package manifest (`vessel` `1.6.0`, entry `vessel.main`) |
+| `package.blood` | Package manifest (`vessel` `1.6.1`, entry `vessel.main`) |
 | `error.blood` | `VesselError`, UTF-8 truncation, timing formatters, env/home helpers |
 | `http_client.blood` | HTTP/1.1 client over `std.sys.Net` (`Content-Length` + chunked) for CDP and Ollama |
 | `ws.blood` | RFC 6455 WebSocket client (SHA-1 handshake, masked/fragmented 64 MB frames, Ping/Pong) |

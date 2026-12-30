@@ -1,6 +1,6 @@
 namespace vessel
 
-const VERSION: str = "1.6.0"
+const VERSION: str = "1.6.1"
 
 priv fn print_usage() needs { std.sys.Stdio } {
     let help = """

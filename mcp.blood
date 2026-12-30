@@ -121,7 +121,7 @@ pub fn mcp_tools_list_result() -> str {
 
 /// Static JSON response for MCP `initialize`.
 pub fn mcp_initialize_result() -> str {
-    "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"vessel\",\"version\":\"1.6.0\"}}"
+    "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"vessel\",\"version\":\"1.6.1\"}}"
 }
 
 /// Build a JSON-RPC 2.0 response envelope line (with trailing newline).
@@ -760,7 +760,7 @@ test "mcp_shape_view pins price and keyword lines first" {
 
 test "mcp_dispatch_static handles initialize and all 26 tools in tools/list" {
     let init = mcp_dispatch_static("initialize")
-    assert init is .Some(s) && s.contains("\"vessel\"") && s.contains("1.6.0")
+    assert init is .Some(s) && s.contains("\"vessel\"") && s.contains("1.6.1")
     let list = mcp_dispatch_static("tools/list")
     assert list is .Some(s) && s.contains("\"storage_state\"") && s.contains("\"click_selector\"") && s.contains("\"screenshot\"")
     let parsed = std.json.Value.parse(list ?? "{}")?
