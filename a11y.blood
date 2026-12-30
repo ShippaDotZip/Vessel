@@ -349,7 +349,7 @@ pub fn build_snapshot(nodes: Vec<RawAxNode>, taken_at_ns: u64) -> Snapshot {
         let role = nodes[i].role.clone()
         let name = nodes[i].name.clone()
 
-        if role == "StaticText" && has_digit(name) {
+        if role == "StaticText" && (has_digit(name) || (name.contains("\n") && name.contains("{"))) {
             role = "text"
         }
         if !is_interesting_role(role) && role != "text" {
@@ -379,7 +379,8 @@ pub fn build_snapshot(nodes: Vec<RawAxNode>, taken_at_ns: u64) -> Snapshot {
         seen.insert(move key, count)
 
         let ref_id = make_stable_ref(role, name, count)
-        let short_name = truncate_chars(name, 120)
+        let text_cap: u64 = if role == "text" && (nodes.len() <= 20 || name.contains("\n")) { 1600 } else { 120 }
+        let short_name = truncate_chars(name, text_cap)
 
         elements.push(A11yElement {
             ref_id,
@@ -739,4 +740,38 @@ test "build_snapshot filters roles, promotes digit StaticText, and diffs cleanly
 
     let view = format_observe_view(.Some(snap.clone()), snap, false)
     assert view == "(no change)"
+}
+
+test "build_snapshot preserves multi-line StaticText beyond 120 chars" {
+    let raw_json = """
+        {
+          "nodes": [
+            {"nodeId": "1", "role": {"value": "RootWebArea"}, "name": {"value": ""}},
+            {"nodeId": "2", "role": {"value": "StaticText"}, "name": {"value": "{\\n  \\"args\\": {},\\n  \\"data\\": \\"\\",\\n  \\"files\\": {},\\n  \\"form\\": {\\n    \\"custname\\": \\"Brandon\\",\\n    \\"size\\": \\"medium\\",\\n    \\"topping\\": \\"cheese\\"\\n  },\\n  \\"headers\\": {\\n    \\"Host\\": \\"httpbin.org\\"\\n  }\\n}"}, "backendDOMNodeId": 10}
+          ]
+        }
+    """
+    let parsed = std.json.Value.parse(raw_json)?
+    let nodes: Vec<RawAxNode> = []
+    parse_ax_tree_nodes(0, parsed, mut nodes)
+    // Add 25 ignored nodes so nodes.len() > 20, proving multi-line preservation works on real pages.
+    let k: u64 = 0
+    while k < 25 {
+        nodes.push(RawAxNode {
+            id: "0:ign",
+            role: "generic",
+            name: "",
+            ignored: true,
+            child_ids: [],
+            states: [],
+            value: .None,
+            backend_id: .None,
+            session_id: "",
+        })
+        k += 1
+    }
+    let snap = build_snapshot(nodes, 1000)
+    assert snap.elements.len() == 1
+    assert snap.elements[0].name.contains("Brandon")
+    assert snap.elements[0].name.contains("cheese")
 }

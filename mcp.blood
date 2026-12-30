@@ -15,6 +15,9 @@ pub fn mcp_shape_view(view: str) -> str {
             break
         }
         let lower = std.text.ascii_lower_str(lines[i])
+        if lower.contains("] checkbox ") || lower.contains("] spinbutton ") {
+            continue
+        }
         let hit = for w in pin_words {
             if lower.contains(w) {
                 break true
@@ -39,6 +42,74 @@ pub fn mcp_shape_view(view: str) -> str {
     }
     let joined = std.text.join(combined, "\n")
     truncate_chars(joined, 5000)
+}
+
+/// Shape an MCP snapshot view with current URL header plus explicit bot-wall / 404 recovery banners.
+pub fn mcp_format_view(url: str, view: str, element_count: u64) -> str {
+    let shaped = mcp_shape_view(view)
+    let low = std.text.ascii_lower_str(shaped)
+    let b = std.bytes.Bytes.with_capacity(shaped.len() + url.len() + 260)
+    if !url.is_empty() {
+        b.push_str("URL: ")
+        b.push_str(url)
+        b.push_byte('\n')
+    }
+    let is_wall = (element_count < 15 && (
+        low.contains("[http 403]")
+        || low.contains("press & hold")
+        || low.contains("verify you are human")
+        || low.contains("are you a robot")
+        || low.contains("captcha")
+        || low.contains("access denied")
+        || low.contains("just a moment")
+        || low.contains("unusual traffic")
+    )) || (element_count <= 2 && low.contains("[http 403]"))
+    if is_wall {
+        b.push_str("[BOT WALL DETECTED — STOP retrying and call handoff now.]\n")
+    } else if low.contains("[http 404]")
+        || low.contains("404 not found")
+        || low.contains("page not found")
+        || low.contains("something went wrong") {
+        b.push_str("[PAGE NOT FOUND / ERROR — Do NOT guess another URL, do NOT give up, and do NOT answer from memory! Use fill(ref=\"...\", text=\"...\") + press_key(\"Enter\") on the search textbox below, OR call goto(\"https://duckduckgo.com/?q=...\") now.]\n")
+    }
+    b.push_str(shaped)
+    b.to_str() ?? shaped
+}
+
+/// Normalize small-model ref inputs like `"[e0586fa]"` or `"[e0586fa] textbox \"Search\""` -> `"e0586fa"`.
+pub fn mcp_normalize_ref(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() {
+        return ""
+    }
+    let start: u64 = if s.byte(0) == '[' { 1 } else { 0 }
+    let end: u64 = start
+    while end < s.len() {
+        let ch = s.byte(end)
+        if ch == ']' || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+            break
+        }
+        end += 1
+    }
+    if end <= start {
+        return s
+    }
+    let sub: view str = s[start..end]
+    sub.to_owned()
+}
+
+/// Return true if an MCP error indicates a dead WebSocket/CDP transport or closed tab session so the server can self-heal.
+pub fn mcp_is_transport_error(msg: str) -> bool {
+    let low = std.text.ascii_lower_str(msg)
+    low.contains("websocket")
+        || low.contains("broken pipe")
+        || low.contains("connection reset")
+        || low.contains("disconnected")
+        || low.contains("cdp read")
+        || low.contains("session with given id not found")
+        || low.contains("target closed")
+        || low.contains("no target with given id")
+        || low.contains("timed out")
 }
 
 /// Static JSON tool definitions for MCP `tools/list` (26 tools).
@@ -87,7 +158,7 @@ pub fn mcp_tool_image_result(base64_png: str) -> str {
     b.to_str() ?? "{}"
 }
 
-priv fn mcp_call_tool(mut b: Browser, name: str, args: std.json.Value) -> (str, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { VesselError } {
+priv fn mcp_call_tool(mut b: Browser, name: str, args: std.json.Value, safe_mode: bool) -> (str, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { VesselError } {
     if name == "goto" {
         let url = if args.get_view("url") is .Some(v) { v.as_str() ?? "" } else { "" }
         if url.is_empty() {
@@ -95,13 +166,15 @@ priv fn mcp_call_tool(mut b: Browser, name: str, args: std.json.Value) -> (str, 
         }
         let wait_text: Option<str> = if args.get_view("wait_text") is .Some(v) { v.as_str() } else { .None }
         let _ = b.goto(url, wait_text, 10)?
-        let (_, view) = b.observe(true)?
-        return (mcp_shape_view(view), false)
+        let (snap, view) = b.observe(true)?
+        let cur_url = (try b.url()).ok() ?? url
+        return (mcp_format_view(cur_url, view, snap.elements.len()), false)
     }
     if name == "observe" {
         let full = if args.get_view("full") is .Some(v) { v.as_bool() ?? false } else { false }
-        let (_, view) = b.observe(full)?
-        return (mcp_shape_view(view), false)
+        let (snap, view) = b.observe(full)?
+        let cur_url = (try b.url()).ok() ?? ""
+        return (mcp_format_view(cur_url, view, snap.elements.len()), false)
     }
     if name == "find" {
         let query = if args.get_view("query") is .Some(v) { v.as_str() ?? "" } else { "" }
@@ -111,12 +184,24 @@ priv fn mcp_call_tool(mut b: Browser, name: str, args: std.json.Value) -> (str, 
         let role_opt: Option<str> = if args.get_view("role") is .Some(v) { v.as_str() } else { .None }
         let limit = if args.get_view("limit") is .Some(v) { v.as_u64() ?? 15 } else { 15 }
         let res = b.find_in_page(query, role_opt, limit)?
-        return (res, false)
+        let cur_url = (try b.url()).ok() ?? ""
+        if cur_url.is_empty() {
+            return (res, false)
+        }
+        return ("URL: $cur_url\n$res", false)
     }
     if name == "click" {
-        let ref_id = if args.get_view("ref") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let ref_id = mcp_normalize_ref(if args.get_view("ref") is .Some(v) { v.as_str() ?? "" } else { "" })
         if ref_id.is_empty() {
             fail err("click requires ref")
+        }
+        if safe_mode {
+            if b.ref_label(ref_id) is .Some(lbl) {
+                let ctx = b.last_view_context()
+                if is_destructive_click(lbl, ctx) is .Some(dkw) {
+                    fail err("BLOCKED (safe mode): destructive/financial action \"$lbl\" ($dkw) — call handoff for human confirmation")
+                }
+            }
         }
         let href_opt = b.href(ref_id)?
         let navigated = false
@@ -129,8 +214,9 @@ priv fn mcp_call_tool(mut b: Browser, name: str, args: std.json.Value) -> (str, 
         if !navigated {
             b.click(ref_id)?
         }
-        let (_, view) = b.observe(false)?
-        return (mcp_shape_view(view), false)
+        let (snap, view) = b.observe(false)?
+        let cur_url = (try b.url()).ok() ?? ""
+        return ("Clicked $ref_id.\n${mcp_format_view(cur_url, view, snap.elements.len())}", false)
     }
     if name == "click_selector" {
         let sel = if args.get_view("selector") is .Some(v) { v.as_str() ?? "" } else { "" }
@@ -148,7 +234,7 @@ priv fn mcp_call_tool(mut b: Browser, name: str, args: std.json.Value) -> (str, 
         return (mcp_shape_view(view), false)
     }
     if name == "hover" {
-        let ref_id = if args.get_view("ref") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let ref_id = mcp_normalize_ref(if args.get_view("ref") is .Some(v) { v.as_str() ?? "" } else { "" })
         if ref_id.is_empty() {
             fail err("hover requires ref")
         }
@@ -157,18 +243,20 @@ priv fn mcp_call_tool(mut b: Browser, name: str, args: std.json.Value) -> (str, 
         return (mcp_shape_view(view), false)
     }
     if name == "fill" {
-        let ref_id = if args.get_view("ref") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let ref_id = mcp_normalize_ref(if args.get_view("ref") is .Some(v) { v.as_str() ?? "" } else { "" })
         let text_raw = if args.get_view("text") is .Some(v) { v.as_str() ?? "" } else { "" }
         if ref_id.is_empty() {
             fail err("fill requires ref")
         }
-        b.fill(ref_id, truncate_chars(text_raw, 2000))?
-        let (_, view) = b.observe(false)?
-        return (mcp_shape_view(view), false)
+        let clipped = truncate_chars(text_raw, 2000)
+        b.fill(ref_id, clipped)?
+        let (snap, view) = b.observe(false)?
+        let cur_url = (try b.url()).ok() ?? ""
+        return ("Filled $ref_id.\n${mcp_format_view(cur_url, view, snap.elements.len())}", false)
     }
     if name == "drag" {
-        let from_ref = if args.get_view("from_ref") is .Some(v) { v.as_str() ?? "" } else if args.get_view("ref") is .Some(rv) { rv.as_str() ?? "" } else { "" }
-        let to_ref = if args.get_view("to_ref") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let from_ref = mcp_normalize_ref(if args.get_view("from_ref") is .Some(v) { v.as_str() ?? "" } else if args.get_view("ref") is .Some(rv) { rv.as_str() ?? "" } else { "" })
+        let to_ref = mcp_normalize_ref(if args.get_view("to_ref") is .Some(v) { v.as_str() ?? "" } else { "" })
         if from_ref.is_empty() || to_ref.is_empty() {
             fail err("drag requires from_ref and to_ref")
         }
@@ -177,7 +265,7 @@ priv fn mcp_call_tool(mut b: Browser, name: str, args: std.json.Value) -> (str, 
         return (mcp_shape_view(view), false)
     }
     if name == "upload_file" {
-        let ref_id = if args.get_view("ref") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let ref_id = mcp_normalize_ref(if args.get_view("ref") is .Some(v) { v.as_str() ?? "" } else { "" })
         if ref_id.is_empty() {
             fail err("upload_file requires ref")
         }
@@ -203,26 +291,34 @@ priv fn mcp_call_tool(mut b: Browser, name: str, args: std.json.Value) -> (str, 
             fail err("press_key requires key (e.g. Enter, Escape, Tab)")
         }
         b.press_key(key)?
-        let (_, view) = b.observe(false)?
-        return (mcp_shape_view(view), false)
+        let (snap, view) = b.observe(false)?
+        let cur_url = (try b.url()).ok() ?? ""
+        return ("Pressed $key.\n${mcp_format_view(cur_url, view, snap.elements.len())}", false)
     }
     if name == "scroll" {
         let dir = if args.get_view("direction") is .Some(v) { v.as_str() ?? "down" } else { "down" }
         let amt = if args.get_view("amount") is .Some(v) { v.as_i64() ?? 700 } else { 700 }
-        let ref_opt: Option<str> = if args.get_view("ref") is .Some(v) { v.as_str() } else { .None }
+        let ref_opt: Option<str> = if args.get_view("ref") is .Some(v) {
+            if v.as_str() is .Some(rs) {
+                let nr = mcp_normalize_ref(rs)
+                if nr.is_empty() { .None } else { .Some(nr) }
+            } else { .None }
+        } else { .None }
         b.scroll(dir, amt, ref_opt)?
-        let (_, view) = b.observe(false)?
-        return (mcp_shape_view(view), false)
+        let (snap, view) = b.observe(false)?
+        let cur_url = (try b.url()).ok() ?? ""
+        return (mcp_format_view(cur_url, view, snap.elements.len()), false)
     }
     if name == "select" {
-        let ref_id = if args.get_view("ref") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let ref_id = mcp_normalize_ref(if args.get_view("ref") is .Some(v) { v.as_str() ?? "" } else { "" })
         let text_val = if args.get_view("text") is .Some(v) { v.as_str() ?? "" } else { "" }
         if ref_id.is_empty() {
             fail err("select requires ref")
         }
         let chosen = b.select_option(ref_id, text_val)?
-        let (_, view) = b.observe(false)?
-        return ("Selected: $chosen\n${mcp_shape_view(view)}", false)
+        let (snap, view) = b.observe(false)?
+        let cur_url = (try b.url()).ok() ?? ""
+        return ("Selected: $chosen\n${mcp_format_view(cur_url, view, snap.elements.len())}", false)
     }
     if name == "wait_for" {
         let text = if args.get_view("text") is .Some(v) { v.as_str() ?? "" } else { "" }
@@ -444,17 +540,40 @@ priv fn mcp_call_tool(mut b: Browser, name: str, args: std.json.Value) -> (str, 
                 for i in 0..kv.len() {
                     if kv.at_view(i) is .Some(item) {
                         if item.as_str() is .Some(ks) {
-                            keywords.push(ks)
+                            if !ks.trim().is_empty() {
+                                keywords.push(ks.trim())
+                            }
                         }
                     }
                 }
             }
         }
+        // Small-model fallback: accept `query` string if `keywords` array was omitted
+        if keywords.is_empty() {
+            if args.get_view("query") is .Some(qv) {
+                if qv.as_str() is .Some(qs) {
+                    for w in qs.split(" ") {
+                        let tw = w.trim()
+                        if tw.len() >= 2 {
+                            keywords.push(tw)
+                        }
+                    }
+                }
+            }
+        }
+        if keywords.is_empty() {
+            fail err("extract requires keywords (array) or query (string); call goto(url) first if you haven't opened the target page yet")
+        }
         let (_, txt) = b.extract(keywords)?
-        return (txt, false)
+        let cur_url = (try b.url()).ok() ?? ""
+        let capped = truncate_chars(txt, 5000)
+        if cur_url.is_empty() {
+            return (capped, false)
+        }
+        return ("URL: $cur_url\n$capped", false)
     }
     if name == "capture_ref" {
-        let ref_id = if args.get_view("ref") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let ref_id = mcp_normalize_ref(if args.get_view("ref") is .Some(v) { v.as_str() ?? "" } else { "" })
         if ref_id.is_empty() {
             fail err("capture_ref requires ref")
         }
@@ -585,19 +704,30 @@ pub fn run_mcp_server(opts: BrowserOptions) needs { std.sys.Host } {
                     download_dir: opts.download_dir.clone(),
                     viewport: opts.viewport,
                     ephemeral: opts.ephemeral,
+                    safe_mode: opts.safe_mode,
                 })
             }
             match move ensured_res {
                 .Ok(b) => {
-                    let call_res = try mcp_call_tool(mut b, tool_name, tool_args)
-                    browser_opt = .Some(b)
+                    let call_res = try mcp_call_tool(mut b, tool_name, tool_args, opts.safe_mode)
                     match call_res {
-                        .Ok((payload, is_img)) => if is_img {
-                            mcp_tool_image_result(payload)
-                        } else {
-                            mcp_tool_text_result(payload, false)
+                        .Ok((payload, is_img)) => {
+                            browser_opt = .Some(b)
+                            if is_img {
+                                mcp_tool_image_result(payload)
+                            } else {
+                                mcp_tool_text_result(payload, false)
+                            }
                         }
-                        .Err(e) => mcp_tool_text_result("error: ${e.message}", true)
+                        .Err(e) => {
+                            if mcp_is_transport_error(e.message) {
+                                b.stop()
+                                browser_opt = .None
+                            } else {
+                                browser_opt = .Some(b)
+                            }
+                            mcp_tool_text_result("error: ${e.message}", true)
+                        }
                     }
                 }
                 .Err(e) => {
@@ -635,4 +765,30 @@ test "mcp_dispatch_static handles initialize and all 26 tools in tools/list" {
     assert list is .Some(s) && s.contains("\"storage_state\"") && s.contains("\"click_selector\"") && s.contains("\"screenshot\"")
     let parsed = std.json.Value.parse(list ?? "{}")?
     assert parsed.get_view("tools") is .Some(t) && t.len() == 26
+}
+
+test "mcp_format_view prepends URL and bot-wall or 404 recovery banners" {
+    let wall = mcp_format_view("https://www.zillow.com/lutz-fl/", "[HTTP 403]\n[e1] button \"Press & Hold\"", 2)
+    assert wall.starts_with("URL: https://www.zillow.com/lutz-fl/\n")
+    assert wall.contains("[BOT WALL DETECTED")
+    let nf = mcp_format_view("https://www.allrecipes.com/recipe/999/", "[e1] heading \"404 Not Found\"\n[e2] textbox \"Search\"", 40)
+    assert nf.contains("[PAGE NOT FOUND / ERROR")
+    let ok = mcp_format_view("https://www.walmart.com/search?q=hub", "[e1] heading \"ACASIS Hub $59.00\"", 50)
+    assert ok.starts_with("URL: https://www.walmart.com/search?q=hub\n")
+    assert !ok.contains("[BOT WALL") && !ok.contains("[PAGE NOT FOUND")
+}
+
+test "mcp_is_transport_error detects dead WebSocket without false positives" {
+    assert mcp_is_transport_error("WebSocket send_text failed")
+    assert mcp_is_transport_error("CDP read error: connection reset")
+    assert mcp_is_transport_error("Page.navigate: {\"code\":-32001,\"message\":\"Session with given id not found.\"}")
+    assert !mcp_is_transport_error("click requires ref")
+    assert !mcp_is_transport_error("BLOCKED (safe mode): destructive/financial action")
+}
+
+test "mcp_normalize_ref extracts bare ref from brackets and snapshot lines" {
+    assert mcp_normalize_ref("e0586fa") == "e0586fa"
+    assert mcp_normalize_ref("[e0586fa]") == "e0586fa"
+    assert mcp_normalize_ref("  [e0586fa-2] textbox \"Search the site\" (required=True)") == "e0586fa-2"
+    assert mcp_normalize_ref("") == ""
 }
